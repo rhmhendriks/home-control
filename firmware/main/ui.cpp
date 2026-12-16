@@ -56,14 +56,16 @@ char selected_media_player_id[129]{};
 int media_tab;             // 0 = Radio, 1 = Spotify, 2 = Nu spelend
 int radio_filter = 1;      // 0 = Favorieten, 1 = Alles
 int radio_country_idx = 0; // 0=NL, 1=BE, 2=DE, 3=GB, 4=US, 5=FR, 6=POPULAR
+int media_page_idx = 0;    // 0-based page index (10 items per page)
 bool media_catalog_requested;
 bool render_scheduled;
 
+constexpr size_t media_page_size = 10;
 constexpr const char *radio_country_codes[7] = {"NL", "BE", "DE", "GB", "US", "FR", "POPULAR"};
 constexpr const char *radio_country_options =
     "Nederland (NL)\nBelgië (BE)\nDuitsland (DE)\nVK (GB)\nVS (US)\nFrankrijk (FR)\nPopulair";
 
-lv_image_dsc_t art_dsc_pool[12]{};
+lv_image_dsc_t art_dsc_pool[32]{};
 
 struct FlowDotAnim {
     lv_obj_t *obj;
@@ -798,6 +800,7 @@ void select_cast_player_cb(lv_event_t *event) {
 
 void select_media_tab_cb(lv_event_t *event) {
     media_tab = static_cast<int>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
+    media_page_idx = 0;
     if (media_tab == 0 || media_tab == 1) ensure_media_catalog(true);
     render();
     last_touch = lv_tick_get();
@@ -805,6 +808,7 @@ void select_media_tab_cb(lv_event_t *event) {
 
 void select_radio_filter_cb(lv_event_t *event) {
     radio_filter = static_cast<int>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
+    media_page_idx = 0;
     ensure_media_catalog(true);
     render();
     last_touch = lv_tick_get();
@@ -816,7 +820,23 @@ void select_radio_country_cb(lv_event_t *event) {
     if (sel >= 0 && sel < 7 && sel != radio_country_idx) {
         radio_country_idx = sel;
         radio_filter = 1; // Switch to country list automatically when choosing a country.
+        media_page_idx = 0;
         ensure_media_catalog(true);
+        render();
+    }
+    last_touch = lv_tick_get();
+}
+
+void step_media_page_cb(lv_event_t *event) {
+    const int delta = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(event)));
+    const int total_pages = snapshot.media_catalog_count > 0
+                                ? static_cast<int>((snapshot.media_catalog_count + media_page_size - 1) / media_page_size)
+                                : 1;
+    int next = media_page_idx + delta;
+    if (next < 0) next = 0;
+    if (next >= total_pages) next = total_pages - 1;
+    if (next != media_page_idx) {
+        media_page_idx = next;
         render();
     }
     last_touch = lv_tick_get();
@@ -865,7 +885,7 @@ lv_obj_t *render_art_thumb(lv_obj_t *parent, const char *art_key, int box_size, 
     const uint8_t *pixels = nullptr;
     uint16_t w = 0, h = 0;
     const int slot = (art_key && art_key[0]) ? panel_get_cover_art(art_key, pixels, w, h) : -1;
-    if (slot >= 0 && slot < 12 && pixels && w > 0 && h > 0) {
+    if (slot >= 0 && slot < 32 && pixels && w > 0 && h > 0) {
         lv_image_dsc_t &dsc = art_dsc_pool[slot];
         dsc = {};
         dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
@@ -2221,7 +2241,14 @@ void render_media_catalog_list(lv_obj_t *parent, bool in_dialog) {
     lv_obj_t *list = column(parent, LV_PCT(100), in_dialog ? 300 : LV_SIZE_CONTENT, 8);
     if (in_dialog) lv_obj_set_scrollable(list, true);
 
-    for (size_t i = 0; i < snapshot.media_catalog_count && i < 24; ++i) {
+    const size_t total = snapshot.media_catalog_count < 24 ? snapshot.media_catalog_count : 24;
+    const size_t total_pages = total > 0 ? (total + media_page_size - 1) / media_page_size : 1;
+    if (media_page_idx >= static_cast<int>(total_pages)) media_page_idx = static_cast<int>(total_pages) - 1;
+    if (media_page_idx < 0) media_page_idx = 0;
+    const size_t start = static_cast<size_t>(media_page_idx) * media_page_size;
+    const size_t end = (start + media_page_size < total) ? (start + media_page_size) : total;
+
+    for (size_t i = start; i < end; ++i) {
         const PanelMediaItem &it = snapshot.media_catalog[i];
         lv_obj_t *item_row = row(list, LV_PCT(100), LV_SIZE_CONTENT, 10);
         style_card(item_row, false);
@@ -2250,6 +2277,21 @@ void render_media_catalog_list(lv_obj_t *parent, bool in_dialog) {
                                     reinterpret_cast<void *>(i), it.favorite);
             lv_obj_set_size(star, 46, 40);
         }
+    }
+
+    if (total_pages > 1) {
+        lv_obj_t *pager = row(parent, LV_PCT(100), LV_SIZE_CONTENT, 12);
+        lv_obj_set_flex_align(pager, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_t *prev = button(pager, LV_SYMBOL_LEFT " Vorige", step_media_page_cb,
+                                reinterpret_cast<void *>(static_cast<intptr_t>(-1)), media_page_idx > 0);
+        lv_obj_set_size(prev, 136, 42);
+        char pbuf[32];
+        std::snprintf(pbuf, sizeof(pbuf), "Pagina %d / %zu", media_page_idx + 1, total_pages);
+        text(pager, pbuf, &ui_font_16, col_muted);
+        lv_obj_t *next = button(pager, "Volgende " LV_SYMBOL_RIGHT, step_media_page_cb,
+                                reinterpret_cast<void *>(static_cast<intptr_t>(1)),
+                                media_page_idx + 1 < static_cast<int>(total_pages));
+        lv_obj_set_size(next, 146, 42);
     }
 }
 

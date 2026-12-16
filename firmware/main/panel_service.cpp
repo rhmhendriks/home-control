@@ -38,7 +38,7 @@ enum class CommandType : uint8_t {
     ResetSetup,
 };
 
-constexpr size_t art_slots_max = 12;
+constexpr size_t art_slots_max = 32;
 constexpr uint16_t art_dim = 80;
 constexpr size_t art_byte_size = static_cast<size_t>(art_dim) * art_dim * 2;
 
