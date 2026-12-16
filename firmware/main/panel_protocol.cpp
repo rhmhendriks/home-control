@@ -90,6 +90,7 @@ bool entity(const cJSON *node, PanelEntity &out) {
     if (!out.name[0]) text(out.name, id);
     text(out.state, value(node, "state"));
     text(out.unit, value(node, "unit"));
+    text(out.scope, value(node, "scope"));
 
     if (flag(node, "can_dim")) out.light_caps |= LIGHT_CAP_DIM;
     if (flag(node, "can_ct")) out.light_caps |= LIGHT_CAP_CT;
@@ -319,7 +320,10 @@ bool panel_parse_dashboard(const char *body, PanelSnapshot &out) {
         }
 
         const cJSON *flow = cJSON_GetObjectItemCaseSensitive(energy, "flow");
+        std::strcpy(out.energy.flow.period, "day");
         if (cJSON_IsObject(flow)) {
+            const char *per = value(flow, "period");
+            if (per && per[0]) text(out.energy.flow.period, per);
             auto read_num = [&](const char *key, bool &has_out, float &val_out) {
                 const cJSON *item = cJSON_GetObjectItemCaseSensitive(flow, key);
                 if (cJSON_IsNumber(item)) {
@@ -333,8 +337,13 @@ bool panel_parse_dashboard(const char *body, PanelSnapshot &out) {
             read_num("grid_kwh", out.energy.flow.has_grid_kwh, out.energy.flow.grid_kwh);
             read_num("solar_kwh", out.energy.flow.has_solar_kwh, out.energy.flow.solar_kwh);
             read_num("return_kwh", out.energy.flow.has_return_kwh, out.energy.flow.return_kwh);
+            read_num("solar_to_home_kwh", out.energy.flow.has_solar_to_home_kwh, out.energy.flow.solar_to_home_kwh);
+            read_num("solar_to_grid_kwh", out.energy.flow.has_solar_to_grid_kwh, out.energy.flow.solar_to_grid_kwh);
+            read_num("home_kwh", out.energy.flow.has_home_kwh, out.energy.flow.home_kwh);
+            read_num("low_carbon_kwh", out.energy.flow.has_low_carbon_kwh, out.energy.flow.low_carbon_kwh);
             read_num("cost_eur", out.energy.flow.has_cost_eur, out.energy.flow.cost_eur);
             read_num("gas_m3", out.energy.flow.has_gas_m3, out.energy.flow.gas_m3);
+            read_num("water_m3", out.energy.flow.has_water_m3, out.energy.flow.water_m3);
         }
     }
     return true;

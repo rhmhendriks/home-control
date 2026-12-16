@@ -30,6 +30,7 @@ enum class CommandType : uint8_t {
     Action,
     ActionRgb,
     SetRotation,
+    SetEnergyPeriod,
     Refresh,
     ResetSetup,
 };
@@ -48,6 +49,7 @@ PanelSnapshot *shared_snapshot_ptr;
 PanelSnapshot *scratch_snapshot_ptr;
 PanelCredentials active_creds{};
 char pending_session[97]{};
+char active_energy_period[10] = "day";
 char *http_buffer;
 
 #define shared_snapshot (*shared_snapshot_ptr)
@@ -165,7 +167,10 @@ bool fetch_dashboard(bool force_ready) {
         mark_stale("Geen wifi-verbinding. Opnieuw proberen...");
         return false;
     }
-    const int status = panel_http_request(active_creds.origin, "/api/home_control_center/dashboard",
+    char path[64];
+    std::snprintf(path, sizeof(path), "/api/home_control_center/dashboard?period=%s",
+                  active_energy_period[0] ? active_energy_period : "day");
+    const int status = panel_http_request(active_creds.origin, path,
                                           nullptr, active_creds.token, http_buffer, response_capacity,
                                           active_creds.verify_tls);
     if (status == 401) {
@@ -194,6 +199,7 @@ void execute_action(const char *entity_id, const char *action, int value, const 
     if (!body) return;
     cJSON_AddStringToObject(body, "entity_id", entity_id);
     cJSON_AddStringToObject(body, "action", action);
+    cJSON_AddStringToObject(body, "period", active_energy_period[0] ? active_energy_period : "day");
     if (value >= 0) cJSON_AddNumberToObject(body, "value", value);
     if (rgb) {
         cJSON *arr = cJSON_CreateArray();
@@ -511,6 +517,11 @@ void worker_task(void *) {
                     esp_restart();
                 }
                 break;
+            case CommandType::SetEnergyPeriod:
+                copy_str(active_energy_period, cmd.arg1);
+                fetch_dashboard(false);
+                next_poll_us = esp_timer_get_time() + poll_interval_us;
+                break;
             case CommandType::Refresh:
                 fetch_dashboard(false);
                 next_poll_us = esp_timer_get_time() + poll_interval_us;
@@ -661,6 +672,18 @@ bool panel_set_rotation(int degrees) {
     Command cmd{};
     cmd.type = CommandType::SetRotation;
     cmd.value = degrees;
+    return enqueue(cmd);
+}
+
+bool panel_set_energy_period(const char *period) {
+    if (!period) return false;
+    if (std::strcmp(period, "day") != 0 && std::strcmp(period, "week") != 0 &&
+        std::strcmp(period, "month") != 0 && std::strcmp(period, "year") != 0) {
+        return false;
+    }
+    Command cmd{};
+    cmd.type = CommandType::SetEnergyPeriod;
+    copy_str(cmd.arg1, period);
     return enqueue(cmd);
 }
 

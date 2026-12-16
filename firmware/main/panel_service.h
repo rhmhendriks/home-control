@@ -34,6 +34,7 @@ struct PanelEntity {
     char name[97];
     char state[97];
     char unit[25];
+    char scope[8];        // "live", "day", "week", "month", "year", or ""
     uint8_t light_caps;
     int8_t brightness;    // 1..100, or -1 if unknown
     uint16_t kelvin;      // current color_temp_kelvin, or 0
@@ -52,8 +53,9 @@ struct PanelMediaPlayer {
     int8_t volume; // 0..100, or -1 if unavailable
 };
 
-/** Numeric values for the Energy page flow diagram (null/absent flags kept explicit). */
+/** Numeric values for the Energy page distribution diagram (null/absent flags kept explicit). */
 struct PanelEnergyFlow {
+    char period[10];           // "day", "week", "month", "year"
     bool has_grid_w;
     float grid_w;
     bool has_solar_w;
@@ -66,10 +68,20 @@ struct PanelEnergyFlow {
     float solar_kwh;
     bool has_return_kwh;
     float return_kwh;
+    bool has_solar_to_home_kwh;
+    float solar_to_home_kwh;
+    bool has_solar_to_grid_kwh;
+    float solar_to_grid_kwh;
+    bool has_home_kwh;
+    float home_kwh;
+    bool has_low_carbon_kwh;
+    float low_carbon_kwh;
     bool has_cost_eur;
     float cost_eur;
     bool has_gas_m3;
     float gas_m3;
+    bool has_water_m3;
+    float water_m3;
 };
 
 /** Energy circles (2-6 + layout), daily stats (0-4), flow, and individual meters (0-8). */
@@ -132,6 +144,8 @@ bool panel_trigger_action(const char *entity_id, const char *action, int value =
 bool panel_trigger_rgb(const char *entity_id, uint8_t r, uint8_t g, uint8_t b);
 /** Persist a new display rotation angle (0, 90, 180, 270) and reboot to apply it. */
 bool panel_set_rotation(int degrees);
+/** Switch the active Home Assistant Energy period ("day", "week", "month", "year") and refresh. */
+bool panel_set_energy_period(const char *period);
 /** Request an immediate dashboard refresh from Home Assistant. */
 bool panel_request_refresh();
 /** Forget saved configuration and restart the first-boot wizard. */

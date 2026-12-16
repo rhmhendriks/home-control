@@ -52,15 +52,15 @@ int main() {
         "energy": {
             "layout": "grid_3",
             "circles": [
-                {"id":"sensor.p1","name":"Net","state":"592","unit":"W"},
-                {"id":"sensor.pv","name":"Opwek","state":"82","unit":"W"}
+                {"id":"sensor.p1","name":"Net","state":"592","unit":"W","scope":"live"},
+                {"id":"sensor.gas","name":"Gas","state":"0.59","unit":"m³","scope":"day"}
             ],
-            "stats": [{"id":"sensor.day","name":"Vandaag","state":"8.4","unit":"kWh"}],
+            "stats": [{"id":"sensor.day","name":"Vandaag","state":"8.4","unit":"kWh","scope":"day"}],
             "devices": [
                 {"id":"sensor.plug1","name":"Warmtepomp","state":"120","unit":"W","favorite":true},
                 {"id":"sensor.plug2","name":"Media","state":"45","unit":"W","favorite":false}
             ],
-            "flow": {"grid_w":592.0,"solar_w":82.0,"home_w":674.0,"grid_kwh":8.4,"cost_eur":2.14,"gas_m3":3.1}
+            "flow": {"period":"week","grid_w":592.0,"solar_w":82.0,"home_w":674.0,"grid_kwh":11.6,"solar_kwh":3.0,"return_kwh":1.0,"solar_to_home_kwh":2.0,"solar_to_grid_kwh":1.0,"home_kwh":13.6,"low_carbon_kwh":7.67,"cost_eur":2.14,"gas_m3":0.59,"water_m3":0.35}
         }
     })";
     assert(panel_parse_dashboard(dash_json, snap));
@@ -83,10 +83,15 @@ int main() {
     assert(snap.groups[4] == PanelGroup::Device);
     assert(std::strcmp(snap.energy.layout, "grid_3") == 0);
     assert(snap.energy.circle_count == 2);
+    assert(std::strcmp(snap.energy.circles[1].scope, "day") == 0);
     assert(snap.energy.stat_count == 1);
     assert(snap.energy.device_count == 2);
     assert(snap.energy.device_favorite[0] && !snap.energy.device_favorite[1]);
+    assert(std::strcmp(snap.energy.flow.period, "week") == 0);
     assert(snap.energy.flow.has_grid_w && snap.energy.flow.grid_w > 591.0f);
     assert(snap.energy.flow.has_home_w && snap.energy.flow.home_w > 673.0f);
+    assert(snap.energy.flow.has_low_carbon_kwh && snap.energy.flow.low_carbon_kwh > 7.6f);
+    assert(snap.energy.flow.has_home_kwh && snap.energy.flow.home_kwh > 13.5f);
+    assert(snap.energy.flow.has_water_m3 && snap.energy.flow.water_m3 > 0.34f);
     return 0;
 }

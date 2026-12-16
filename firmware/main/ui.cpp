@@ -47,8 +47,8 @@ bool pending_rerender;
 char selected_ssid[33]{};
 char dialog_light_id[129]{};
 bool dialog_color_mode;
-int energy_tab;      // 0 = Stromen, 1 = Apparaten
-bool energy_today;   // false = Nu, true = Vandaag
+int energy_tab;            // 0 = Energieverdeling, 1 = Apparaten
+int energy_period_idx = 1; // 0 = Nu, 1 = Vandaag, 2 = Week, 3 = Maand, 4 = Jaar
 bool ha_use_https = true;
 bool ha_verify_tls = false;
 bool ha_ip_keypad = true;
@@ -625,9 +625,15 @@ void select_energy_tab(lv_event_t *event) {
     last_touch = lv_tick_get();
 }
 
-/** Switch Energy flow period (Nu / Vandaag). */
+/** Switch Energy period (0=Nu, 1=Vandaag, 2=Week, 3=Maand, 4=Jaar). */
 void select_energy_period(lv_event_t *event) {
-    energy_today = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)) != 0;
+    const int idx = static_cast<int>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
+    if (idx < 0 || idx > 4) return;
+    energy_period_idx = idx;
+    constexpr const char *api_periods[5] = {"day", "day", "week", "month", "year"};
+    if (idx > 0 && std::strcmp(snapshot.energy.flow.period, api_periods[idx]) != 0) {
+        panel_set_energy_period(api_periods[idx]);
+    }
     render();
     last_touch = lv_tick_get();
 }
@@ -1361,24 +1367,47 @@ void home(lv_obj_t *body, bool portrait) {
     entity_section(content, "Apparaten", PanelGroup::Device, false, portrait);
 }
 
-/** Format a numeric energy value compactly with unit, or "--" if absent. */
-void format_metric(bool has, float val, const char *unit, int decimals, char *out, size_t cap) {
+/** Replace '.' decimal separators with Dutch ',' in formatted numeric strings. */
+void to_dutch_decimal(char *s) {
+    for (; *s; ++s) {
+        if (*s == '.') *s = ',';
+    }
+}
+
+/** Format a numeric energy value in Dutch notation (matching HA Energy Dashboard), or "--" if absent. */
+void format_dutch_metric(bool has, float val, const char *unit, bool fixed_two_dec, char *out, size_t cap) {
     if (!has) {
         std::snprintf(out, cap, "-- %s", unit);
         return;
     }
-    if (decimals == 0) {
+    const double av = std::fabs(static_cast<double>(val));
+    if (fixed_two_dec) {
+        std::snprintf(out, cap, "%.2f %s", static_cast<double>(val), unit);
+    } else if (av < 0.005) {
+        std::snprintf(out, cap, "0 %s", unit);
+    } else if (av >= 100.0) {
         std::snprintf(out, cap, "%.0f %s", static_cast<double>(val), unit);
-    } else if (decimals == 1) {
+    } else if (av >= 10.0) {
         std::snprintf(out, cap, "%.1f %s", static_cast<double>(val), unit);
     } else {
         std::snprintf(out, cap, "%.2f %s", static_cast<double>(val), unit);
     }
+    to_dutch_decimal(out);
 }
 
-/** Render a single circular Energy node (used on both Ambient and Energy Flow). */
+/** Format a live Watt metric cleanly in Dutch notation. */
+void format_watts(bool has, float val, char *out, size_t cap) {
+    if (!has) {
+        std::snprintf(out, cap, "-- W");
+        return;
+    }
+    std::snprintf(out, cap, "%.0f W", static_cast<double>(val));
+}
+
+/** Render a single circular Energy node (HomeWizard style for Ambient screen). */
 lv_obj_t *energy_circle(lv_obj_t *parent, int diameter, uint32_t accent,
-                        const char *value_str, const char *label_str, bool bubble) {
+                        const char *value_str, const char *label_str,
+                        const char *sub_str, bool bubble) {
     lv_obj_t *gauge = lv_obj_create(parent);
     clear_box(gauge);
     lv_obj_set_size(gauge, diameter, diameter);
@@ -1394,88 +1423,310 @@ lv_obj_t *energy_circle(lv_obj_t *parent, int diameter, uint32_t accent,
     lv_obj_set_width(val_lbl, diameter - 20);
     lv_obj_set_style_text_align(val_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(val_lbl, LV_LABEL_LONG_DOT);
-    lv_obj_align(val_lbl, LV_ALIGN_CENTER, 0, -12);
+    lv_obj_align(val_lbl, LV_ALIGN_CENTER, 0, sub_str && sub_str[0] ? -18 : -12);
 
     lv_obj_t *name_lbl = text(gauge, label_str, &ui_font_14, col_muted);
     lv_obj_set_width(name_lbl, diameter - 24);
     lv_obj_set_style_text_align(name_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_DOT);
-    lv_obj_align(name_lbl, LV_ALIGN_CENTER, 0, 16);
+    lv_obj_align(name_lbl, LV_ALIGN_CENTER, 0, sub_str && sub_str[0] ? 10 : 16);
+
+    if (sub_str && sub_str[0]) {
+        lv_obj_t *sub_lbl = text(gauge, sub_str, &ui_font_14, accent);
+        lv_obj_set_width(sub_lbl, diameter - 32);
+        lv_obj_set_style_text_align(sub_lbl, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_align(sub_lbl, LV_ALIGN_CENTER, 0, 32);
+    }
     return gauge;
 }
 
-/** Render the Energy page matching prototype/app.js (Stromen + Apparaten with favorite toggle). */
+/** Draw one styled line on the 5-node HA Energieverdeling canvas. */
+void draw_flow_line(lv_obj_t *canvas, const lv_point_precise_t *pts, uint32_t count,
+                    uint32_t color, int width = 2) {
+    lv_obj_t *line = lv_line_create(canvas);
+    lv_line_set_points(line, pts, count);
+    lv_obj_set_style_line_color(line, lv_color_hex(color), 0);
+    lv_obj_set_style_line_width(line, width, 0);
+    lv_obj_set_style_line_rounded(line, true, 0);
+    lv_obj_set_style_line_opa(line, LV_OPA_COVER, 0);
+}
+
+/** Place a small circular flow dot centered at (cx, cy). */
+void draw_flow_dot(lv_obj_t *canvas, int cx, int cy, int diameter, uint32_t color) {
+    lv_obj_t *dot = lv_obj_create(canvas);
+    clear_box(dot);
+    lv_obj_set_size(dot, diameter, diameter);
+    lv_obj_set_pos(dot, cx - diameter / 2, cy - diameter / 2);
+    lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(dot, lv_color_hex(color), 0);
+    lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+}
+
+/** Render a standard single-ring node on the 5-node Energieverdeling canvas. */
+lv_obj_t *draw_dist_node(lv_obj_t *canvas, int cx, int cy, int diam, uint32_t ring_col,
+                         const char *title_str, bool title_above) {
+    lv_obj_t *node = lv_obj_create(canvas);
+    clear_box(node);
+    lv_obj_set_size(node, diam, diam);
+    lv_obj_set_pos(node, cx - diam / 2, cy - diam / 2);
+    lv_obj_set_style_radius(node, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(node, lv_color_hex(0x13161B), 0);
+    lv_obj_set_style_bg_opa(node, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(node, 4, 0);
+    lv_obj_set_style_border_color(node, lv_color_hex(ring_col), 0);
+
+    lv_obj_t *lbl = text(canvas, title_str, &ui_font_16, col_muted);
+    lv_obj_set_width(lbl, 160);
+    lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(lbl, cx - 80, title_above ? (cy - diam / 2 - 28) : (cy + diam / 2 + 10));
+    return node;
+}
+
+/** Render the exact 5-node Home Assistant Energieverdeling diagram in our dark theme. */
+void render_ha_distribution(lv_obj_t *parent, const PanelEnergyFlow &fl, bool live_mode) {
+    // Colors matching HA's native Energieverdeling while staying harmonious on #101114.
+    constexpr uint32_t c_low_carbon = 0x2EA866;
+    constexpr uint32_t c_solar = 0xE5A033;
+    constexpr uint32_t c_gas = 0xC95656;
+    constexpr uint32_t c_grid = 0x5694D0;
+    constexpr uint32_t c_export = 0xA07FD4;
+    constexpr uint32_t c_dim_line = 0x2A2F3A;
+
+    // Static LVGL point arrays for the 5 exact connecting lines on the 660x390 canvas.
+    static const lv_point_precise_t pts_low_to_grid[] = {{92, 169}, {92, 219}};
+    static const lv_point_precise_t pts_gas_to_home[] = {{568, 169}, {568, 219}};
+    static const lv_point_precise_t pts_grid_to_home[] = {{159, 296}, {501, 296}};
+    static const lv_point_precise_t pts_solar_to_grid[] = {
+        {318, 169}, {316, 199}, {310, 224}, {299, 244}, {285, 258},
+        {268, 267}, {248, 272}, {227, 275}, {205, 276}, {182, 276}, {159, 276},
+    };
+    static const lv_point_precise_t pts_solar_to_home[] = {
+        {342, 169}, {344, 199}, {350, 224}, {361, 244}, {375, 258},
+        {392, 267}, {412, 272}, {433, 275}, {455, 276}, {478, 276}, {501, 276},
+    };
+
+    lv_obj_t *card = column(parent, LV_PCT(100), LV_SIZE_CONTENT, 8);
+    style_card(card);
+    lv_obj_set_style_pad_ver(card, 18, 0);
+    lv_obj_set_style_pad_hor(card, 12, 0);
+    lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t *title_row = row(card, LV_PCT(100), LV_SIZE_CONTENT, 8);
+    lv_obj_set_style_pad_hor(title_row, 8, 0);
+    lv_obj_set_flex_align(title_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    text(title_row, "Energieverdeling", &ui_font_24, col_text);
+    const char *per_lbl =
+        live_mode ? "Actueel (Nu)"
+                  : (std::strcmp(fl.period, "week") == 0 ? "Deze week"
+                     : std::strcmp(fl.period, "month") == 0 ? "Deze maand"
+                     : std::strcmp(fl.period, "year") == 0 ? "Dit jaar"
+                                                           : "Vandaag");
+    text(title_row, per_lbl, &ui_font_14, col_accent);
+
+    // Fixed 660x390 canvas centered inside the card (fits cleanly in both 800w Portrait and 1280w Landscape).
+    lv_obj_t *canvas = lv_obj_create(card);
+    clear_box(canvas);
+    lv_obj_set_size(canvas, 660, 390);
+    lv_obj_set_scrollable(canvas, false);
+
+    // 1. Draw the 5 flow lines behind the circles.
+    const bool has_low = !live_mode && fl.has_low_carbon_kwh && fl.low_carbon_kwh > 0.0f;
+    const bool has_gas = fl.has_gas_m3 && fl.gas_m3 > 0.0f;
+    const bool has_export = live_mode ? (fl.has_grid_w && fl.grid_w < -0.5f)
+                                      : (fl.has_return_kwh && fl.return_kwh > 0.0f);
+    const bool has_solar_home = live_mode ? (fl.has_solar_w && fl.solar_w > 0.5f)
+                                          : (fl.has_solar_to_home_kwh && fl.solar_to_home_kwh > 0.0f);
+    const bool has_grid_in = live_mode ? (fl.has_grid_w && fl.grid_w > 0.5f)
+                                       : (fl.has_grid_kwh && fl.grid_kwh > 0.0f);
+
+    draw_flow_line(canvas, pts_low_to_grid, 2, has_low ? c_low_carbon : c_dim_line, 2);
+    draw_flow_line(canvas, pts_gas_to_home, 2, has_gas ? c_gas : c_dim_line, 2);
+    draw_flow_line(canvas, pts_solar_to_grid, 11, has_export ? c_export : c_export, has_export ? 3 : 2);
+    draw_flow_line(canvas, pts_solar_to_home, 11, has_solar_home ? c_solar : c_solar, has_solar_home ? 3 : 2);
+    draw_flow_line(canvas, pts_grid_to_home, 2, has_grid_in ? c_grid : c_dim_line, 2);
+
+    if (has_gas) draw_flow_dot(canvas, 568, 174, 10, c_gas);
+    if (has_grid_in) draw_flow_dot(canvas, 224, 296, 12, c_grid);
+    if (has_export) draw_flow_dot(canvas, 224, 275, 10, c_export);
+
+    constexpr int diam = 134;
+
+    // 2. Top-Left: Koolstofarm
+    lv_obj_t *n_low = draw_dist_node(canvas, 92, 102, diam, c_low_carbon, "Koolstofarm", true);
+    lv_obj_t *low_ico = text(n_low, LV_SYMBOL_OK, &ui_font_20, c_low_carbon);
+    lv_obj_align(low_ico, LV_ALIGN_CENTER, 0, -22);
+    char low_buf[32];
+    format_dutch_metric(fl.has_low_carbon_kwh, fl.low_carbon_kwh, "kWh", false, low_buf, sizeof(low_buf));
+    lv_obj_t *low_val = text(n_low, low_buf, &ui_font_16, col_text);
+    lv_obj_align(low_val, LV_ALIGN_CENTER, 0, 14);
+
+    // 3. Top-Center: Zonne-energie
+    lv_obj_t *n_sol = draw_dist_node(canvas, 330, 102, diam, c_solar, "Zonne-energie", true);
+    lv_obj_t *sol_ico = text(n_sol, LV_SYMBOL_CHARGE, &ui_font_20, c_solar);
+    lv_obj_align(sol_ico, LV_ALIGN_CENTER, 0, -22);
+    char sol_buf[32];
+    if (live_mode) format_watts(fl.has_solar_w, fl.solar_w, sol_buf, sizeof(sol_buf));
+    else format_dutch_metric(fl.has_solar_kwh, fl.solar_kwh, "kWh", false, sol_buf, sizeof(sol_buf));
+    lv_obj_t *sol_val = text(n_sol, sol_buf, &ui_font_16, col_text);
+    lv_obj_align(sol_val, LV_ALIGN_CENTER, 0, 14);
+
+    // 4. Top-Right: Gas
+    lv_obj_t *n_gas = draw_dist_node(canvas, 568, 102, diam, c_gas, "Gas", true);
+    lv_obj_t *gas_ico = text(n_gas, LV_SYMBOL_TINT, &ui_font_20, c_gas);
+    lv_obj_align(gas_ico, LV_ALIGN_CENTER, 0, -22);
+    char gas_buf[32];
+    format_dutch_metric(fl.has_gas_m3, fl.gas_m3, "m³", true, gas_buf, sizeof(gas_buf));
+    lv_obj_t *gas_val = text(n_gas, gas_buf, &ui_font_16, col_text);
+    lv_obj_align(gas_val, LV_ALIGN_CENTER, 0, 14);
+
+    // 5. Bottom-Left: Net (export ← purple + import → blue)
+    lv_obj_t *n_grid = draw_dist_node(canvas, 92, 286, diam, c_grid, "Net", false);
+    lv_obj_t *grid_ico = text(n_grid, LV_SYMBOL_SHUFFLE, &ui_font_16, col_text);
+    lv_obj_align(grid_ico, LV_ALIGN_CENTER, 0, -34);
+
+    char exp_num[24], imp_num[24], exp_line[32], imp_line[32];
+    if (live_mode) {
+        const float exp_w = (fl.has_grid_w && fl.grid_w < 0.0f) ? std::fabs(fl.grid_w) : 0.0f;
+        const float imp_w = (fl.has_grid_w && fl.grid_w > 0.0f) ? fl.grid_w : 0.0f;
+        format_watts(fl.has_grid_w, exp_w, exp_num, sizeof(exp_num));
+        format_watts(fl.has_grid_w, imp_w, imp_num, sizeof(imp_num));
+    } else {
+        format_dutch_metric(fl.has_return_kwh, fl.return_kwh, "kWh", false, exp_num, sizeof(exp_num));
+        format_dutch_metric(fl.has_grid_kwh, fl.grid_kwh, "kWh", false, imp_num, sizeof(imp_num));
+    }
+    std::snprintf(exp_line, sizeof(exp_line), "← %s", exp_num);
+    std::snprintf(imp_line, sizeof(imp_line), "→ %s", imp_num);
+
+    lv_obj_t *exp_lbl = text(n_grid, exp_line, &ui_font_14, c_export);
+    lv_obj_align(exp_lbl, LV_ALIGN_CENTER, 0, -2);
+    lv_obj_t *imp_lbl = text(n_grid, imp_line, &ui_font_14, c_grid);
+    lv_obj_align(imp_lbl, LV_ALIGN_CENTER, 0, 22);
+
+    // 6. Bottom-Right: Thuis (multi-color proportional ring: green low-carbon + amber solar + blue fossil grid)
+    lv_obj_t *n_home = lv_obj_create(canvas);
+    clear_box(n_home);
+    lv_obj_set_size(n_home, diam, diam);
+    lv_obj_set_pos(n_home, 568 - diam / 2, 286 - diam / 2);
+    lv_obj_set_style_radius(n_home, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(n_home, lv_color_hex(0x13161B), 0);
+    lv_obj_set_style_bg_opa(n_home, LV_OPA_COVER, 0);
+
+    float home_total = 0.0f;
+    bool has_home_total = false;
+    if (live_mode) {
+        has_home_total = fl.has_home_w;
+        home_total = fl.home_w;
+    } else if (fl.has_home_kwh) {
+        has_home_total = true;
+        home_total = fl.home_kwh;
+    } else if (fl.has_grid_kwh || fl.has_solar_kwh) {
+        has_home_total = true;
+        home_total = (fl.has_grid_kwh ? fl.grid_kwh : 0.0f) +
+                     (fl.has_solar_kwh ? fl.solar_kwh : 0.0f) -
+                     (fl.has_return_kwh ? fl.return_kwh : 0.0f);
+        if (home_total < 0.0f) home_total = 0.0f;
+    }
+
+    int green_deg = 0;
+    int amber_deg = 0;
+    if (!live_mode && has_home_total && home_total > 0.001f) {
+        if (fl.has_low_carbon_kwh && fl.low_carbon_kwh > 0.0f) {
+            green_deg = static_cast<int>(std::lround(360.0 * static_cast<double>(fl.low_carbon_kwh) /
+                                                     static_cast<double>(home_total)));
+            if (green_deg > 360) green_deg = 360;
+        }
+        if (fl.has_solar_to_home_kwh && fl.solar_to_home_kwh > 0.0f) {
+            amber_deg = static_cast<int>(std::lround(360.0 * static_cast<double>(fl.solar_to_home_kwh) /
+                                                     static_cast<double>(home_total)));
+            if (green_deg + amber_deg > 360) amber_deg = 360 - green_deg;
+        }
+    } else if (live_mode && has_home_total && home_total > 0.5f && fl.has_solar_w && fl.solar_w > 0.5f) {
+        amber_deg = static_cast<int>(std::lround(360.0 * static_cast<double>(fl.solar_w) /
+                                                 static_cast<double>(home_total)));
+        if (amber_deg > 360) amber_deg = 360;
+    }
+
+    auto make_ring_arc = [&](uint32_t bg_col, lv_opa_t bg_opa, uint32_t ind_col, int start_deg, int end_deg) {
+        lv_obj_t *arc = lv_arc_create(n_home);
+        lv_obj_set_size(arc, diam, diam);
+        lv_obj_center(arc);
+        lv_obj_remove_style(arc, nullptr, LV_PART_KNOB);
+        lv_obj_remove_flag(arc, LV_OBJ_FLAG_CLICKABLE);
+        lv_arc_set_rotation(arc, 140); // Matches HA screenshot: green across top-left/top, blue bottom-right
+        lv_arc_set_bg_angles(arc, 0, 360);
+        lv_arc_set_angles(arc, start_deg, end_deg);
+        lv_obj_set_style_arc_width(arc, 4, LV_PART_MAIN);
+        lv_obj_set_style_arc_color(arc, lv_color_hex(bg_col), LV_PART_MAIN);
+        lv_obj_set_style_arc_opa(arc, bg_opa, LV_PART_MAIN);
+        lv_obj_set_style_arc_width(arc, 4, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_color(arc, lv_color_hex(ind_col), LV_PART_INDICATOR);
+        lv_obj_set_style_arc_opa(arc, end_deg > start_deg ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_rounded(arc, false, LV_PART_INDICATOR);
+    };
+
+    make_ring_arc(has_home_total ? c_grid : c_dim_line, LV_OPA_COVER, c_low_carbon, 0, green_deg);
+    if (amber_deg > 0) {
+        make_ring_arc(c_dim_line, LV_OPA_TRANSP, c_solar, green_deg, green_deg + amber_deg);
+    }
+
+    lv_obj_t *home_ico = text(n_home, LV_SYMBOL_HOME, &ui_font_20, col_text);
+    lv_obj_align(home_ico, LV_ALIGN_CENTER, 0, -22);
+    char home_buf[32];
+    if (live_mode) format_watts(has_home_total, home_total, home_buf, sizeof(home_buf));
+    else format_dutch_metric(has_home_total, home_total, "kWh", false, home_buf, sizeof(home_buf));
+    lv_obj_t *home_val = text(n_home, home_buf, &ui_font_16, col_text);
+    lv_obj_align(home_val, LV_ALIGN_CENTER, 0, 14);
+
+    lv_obj_t *home_lbl = text(canvas, "thuis", &ui_font_16, col_muted);
+    lv_obj_set_width(home_lbl, 160);
+    lv_obj_set_style_text_align(home_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(home_lbl, 568 - 80, 286 + diam / 2 + 10);
+}
+
+/** Render the Energy page with HA's exact Energieverdeling (Nu/Vandaag/Week/Maand/Jaar) + Apparaten tab. */
 void energy_page(lv_obj_t *body, bool portrait) {
-    lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100), 16);
+    (void)portrait;
+    lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100), 14);
     lv_obj_set_style_pad_all(content, 24, 0);
     lv_obj_set_scrollable(content, true);
 
-    // Header + Stromen / Apparaten tabs
+    // Header + Energieverdeling / Apparaten tabs
     lv_obj_t *header = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
     lv_obj_set_flex_align(header, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     text(header, "Energie.", &ui_font_28, col_text);
     lv_obj_t *tabs = row(header, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 10);
-    lv_obj_t *t_flow = button(tabs, "Stromen", select_energy_tab, reinterpret_cast<void *>(0), energy_tab == 0);
+    lv_obj_t *t_flow = button(tabs, "Verdeling", select_energy_tab, reinterpret_cast<void *>(0), energy_tab == 0);
     lv_obj_t *t_devs = button(tabs, "Apparaten", select_energy_tab, reinterpret_cast<void *>(1), energy_tab == 1);
-    lv_obj_set_width(t_flow, 130);
-    lv_obj_set_width(t_devs, 140);
+    lv_obj_set_width(t_flow, 136);
+    lv_obj_set_width(t_devs, 136);
 
     const PanelEnergy &en = snapshot.energy;
     const PanelEnergyFlow &fl = en.flow;
 
+    // Period selector: Nu | Vandaag | Week | Maand | Jaar
+    lv_obj_t *prow = lv_obj_create(content);
+    clear_box(prow);
+    lv_obj_set_width(prow, LV_PCT(100));
+    lv_obj_set_height(prow, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(prow, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_style_pad_row(prow, 8, 0);
+    lv_obj_set_style_pad_column(prow, 8, 0);
+
+    constexpr const char *period_labels[5] = {"Nu", "Vandaag", "Week", "Maand", "Jaar"};
+    for (int p = 0; p < 5; ++p) {
+        lv_obj_t *pb = button(prow, period_labels[p], select_energy_period,
+                              reinterpret_cast<void *>(static_cast<uintptr_t>(p)),
+                              energy_period_idx == p);
+        lv_obj_set_width(pb, LV_SIZE_CONTENT);
+        lv_obj_set_height(pb, 40);
+        lv_obj_set_style_pad_hor(pb, 18, 0);
+    }
+
     if (energy_tab == 0) {
-        // Nu / Vandaag period selector
-        lv_obj_t *prow = row(content, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 10);
-        lv_obj_t *b_now = button(prow, "Nu", select_energy_period, reinterpret_cast<void *>(0), !energy_today);
-        lv_obj_t *b_day = button(prow, "Vandaag", select_energy_period, reinterpret_cast<void *>(1), energy_today);
-        lv_obj_set_width(b_now, 100);
-        lv_obj_set_width(b_day, 120);
+        const bool live_mode = (energy_period_idx == 0);
+        render_ha_distribution(content, fl, live_mode);
 
-        // HA-style flow diagram: Solar (top), Grid (bottom-left), Home (bottom-right)
-        lv_obj_t *diag = column(content, LV_PCT(100), LV_SIZE_CONTENT, 14);
-        style_card(diag);
-        lv_obj_set_style_pad_ver(diag, 20, 0);
-        lv_obj_set_flex_align(diag, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-
-        char solar_val[32], grid_val[32], home_val[32];
-        const char *grid_label = "Netafname";
-        uint32_t grid_color = 0xC9978A;
-        if (!energy_today) {
-            format_metric(fl.has_solar_w, fl.solar_w, "W", 0, solar_val, sizeof(solar_val));
-            if (fl.has_grid_w && fl.grid_w < 0.0f) {
-                grid_label = "Teruglevering";
-                grid_color = 0x94C8B7;
-                format_metric(true, std::fabs(fl.grid_w), "W", 0, grid_val, sizeof(grid_val));
-            } else {
-                format_metric(fl.has_grid_w, fl.grid_w, "W", 0, grid_val, sizeof(grid_val));
-            }
-            format_metric(fl.has_home_w, fl.home_w, "W", 0, home_val, sizeof(home_val));
-        } else {
-            format_metric(fl.has_solar_kwh, fl.solar_kwh, "kWh", 1, solar_val, sizeof(solar_val));
-            format_metric(fl.has_grid_kwh, fl.grid_kwh, "kWh", 1, grid_val, sizeof(grid_val));
-            const bool has_home_day = fl.has_grid_kwh || fl.has_solar_kwh;
-            float home_day = (fl.has_grid_kwh ? fl.grid_kwh : 0.0f) +
-                             (fl.has_solar_kwh ? fl.solar_kwh : 0.0f) -
-                             (fl.has_return_kwh ? fl.return_kwh : 0.0f);
-            if (home_day < 0.0f) home_day = 0.0f;
-            format_metric(has_home_day, home_day, "kWh", 1, home_val, sizeof(home_val));
-        }
-
-        const int diam = portrait ? 156 : 168;
-        energy_circle(diag, diam, 0xE0C38B, solar_val, "Opwek", false);
-
-        lv_obj_t *arrows = row(diag, portrait ? 320 : 420, LV_SIZE_CONTENT, 12);
-        lv_obj_set_flex_align(arrows, LV_FLEX_ALIGN_SPACE_AROUND, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        text(arrows, energy_today && fl.has_return_kwh ? "Teruglevering" : "↓", &ui_font_14, 0xE0C38B);
-        text(arrows, "↓", &ui_font_14, 0x94C8B7);
-
-        lv_obj_t *bottom = row(diag, portrait ? 420 : 540, LV_SIZE_CONTENT, 16);
-        lv_obj_set_flex_align(bottom, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        energy_circle(bottom, diam, grid_color, grid_val, grid_label, false);
-        text(bottom, (!energy_today && fl.has_grid_w && fl.grid_w < 0.0f) ? "←" : "→", &ui_font_24, grid_color);
-        energy_circle(bottom, diam, 0x94C8B7, home_val, "Woning", false);
-
-        // Summary stats card
+        // Summary totals card for the active HA Energy period
         lv_obj_t *summary = column(content, LV_PCT(100), LV_SIZE_CONTENT, 10);
         style_card(summary);
         auto add_line = [&](const char *lbl, const char *val) {
@@ -1485,17 +1736,29 @@ void energy_page(lv_obj_t *body, bool portrait) {
             text(r, val, &ui_font_16, col_text);
         };
         char buf[32];
-        format_metric(fl.has_grid_kwh, fl.grid_kwh, "kWh", 2, buf, sizeof(buf));
-        add_line("Netafname vandaag", buf);
-        format_metric(fl.has_solar_kwh, fl.solar_kwh, "kWh", 2, buf, sizeof(buf));
-        add_line("Zonne-opwek vandaag", buf);
-        format_metric(fl.has_return_kwh, fl.return_kwh, "kWh", 2, buf, sizeof(buf));
-        add_line("Teruglevering vandaag", buf);
-        if (fl.has_cost_eur) std::snprintf(buf, sizeof(buf), "€ %.2f", static_cast<double>(fl.cost_eur));
-        else std::snprintf(buf, sizeof(buf), "--");
-        add_line("Kosten vandaag", buf);
-        format_metric(fl.has_gas_m3, fl.gas_m3, "m³", 2, buf, sizeof(buf));
-        add_line("Gas vandaag", buf);
+        format_dutch_metric(fl.has_grid_kwh, fl.grid_kwh, "kWh", false, buf, sizeof(buf));
+        add_line("Netafname", buf);
+        format_dutch_metric(fl.has_return_kwh, fl.return_kwh, "kWh", false, buf, sizeof(buf));
+        add_line("Teruglevering", buf);
+        format_dutch_metric(fl.has_solar_kwh, fl.solar_kwh, "kWh", false, buf, sizeof(buf));
+        add_line("Zonne-energie", buf);
+        if (fl.has_low_carbon_kwh) {
+            format_dutch_metric(true, fl.low_carbon_kwh, "kWh", false, buf, sizeof(buf));
+            add_line("Koolstofarm", buf);
+        }
+        format_dutch_metric(fl.has_gas_m3, fl.gas_m3, "m³", true, buf, sizeof(buf));
+        add_line("Gasverbruik", buf);
+        if (fl.has_water_m3) {
+            format_dutch_metric(true, fl.water_m3, "m³", true, buf, sizeof(buf));
+            add_line("Waterverbruik", buf);
+        }
+        if (fl.has_cost_eur) {
+            std::snprintf(buf, sizeof(buf), "€ %.2f", static_cast<double>(fl.cost_eur));
+            to_dutch_decimal(buf);
+        } else {
+            std::snprintf(buf, sizeof(buf), "--");
+        }
+        add_line("Totale kosten", buf);
     } else {
         // Apparaten tab: up to 8 individual energy meters with live star toggle for 2 ambient favorites.
         text(content, "Kies maximaal 2 favorieten (★) die op het rustscherm getoond worden.",
@@ -1505,7 +1768,7 @@ void energy_page(lv_obj_t *body, bool portrait) {
             style_card(empty);
             text(empty, "Nog geen energiemeters ingesteld", &ui_font_20, col_text);
             text(empty,
-                 "Ga in Home Assistant naar Home Control Center → Configureren → Energie-instellingen om verbruikers en cirkels toe te voegen.",
+                 "Voeg individuele apparaten toe in het HA Energie-dashboard of kies ze in Home Control Center → Energie-instellingen.",
                  &ui_font_14, col_muted);
             return;
         }
@@ -1526,6 +1789,7 @@ void energy_page(lv_obj_t *body, bool portrait) {
 
             char vbuf[64];
             format_state(dev, vbuf, sizeof(vbuf));
+            to_dutch_decimal(vbuf);
             text(card, vbuf, &ui_font_20, col_text);
 
             lv_obj_t *star = button(card, fav ? "★" : "☆", toggle_energy_fav_cb,
@@ -1646,15 +1910,24 @@ void ambient(lv_obj_t *body, bool portrait) {
         for (unsigned i = first; i < end; ++i) {
             if (has_custom) {
                 char vbuf[64];
-                format_state(en.circles[i], vbuf, sizeof(vbuf));
-                energy_circle(r, diameter, accents[i % 6], vbuf, en.circles[i].name, true);
+                if (!en.circles[i].state[0]) {
+                    if (en.circles[i].unit[0]) std::snprintf(vbuf, sizeof(vbuf), "-- %s", en.circles[i].unit);
+                    else std::snprintf(vbuf, sizeof(vbuf), "--");
+                } else {
+                    format_state(en.circles[i], vbuf, sizeof(vbuf));
+                    to_dutch_decimal(vbuf);
+                }
+                const char *sub = std::strcmp(en.circles[i].scope, "day") == 0
+                                      ? "Vandaag"
+                                      : (std::strcmp(en.circles[i].scope, "live") == 0 ? "Nu" : "");
+                energy_circle(r, diameter, accents[i % 6], vbuf, en.circles[i].name, sub, true);
             } else {
-                energy_circle(r, diameter, accents[i % 4], def_vals[i], def_lbls[i], true);
+                energy_circle(r, diameter, accents[i % 4], def_vals[i], def_lbls[i], "", true);
             }
         }
     }
 
-    // Extra daily stats bar (up to 4 configured stats).
+    // Extra daily stats bar (up to 4 configured stats, or automatic HA Energy summary).
     if (en.stat_count > 0) {
         lv_obj_t *sbar = row(content, LV_PCT(100), LV_SIZE_CONTENT, 8);
         lv_obj_set_flex_align(sbar, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -1665,12 +1938,20 @@ void ambient(lv_obj_t *body, bool portrait) {
             lv_obj_set_event_bubble(sc, true);
             char vbuf[64];
             format_state(en.stats[i], vbuf, sizeof(vbuf));
+            to_dutch_decimal(vbuf);
             text(sc, en.stats[i].name, &ui_font_14, col_muted);
             text(sc, vbuf, &ui_font_20, col_text);
         }
     } else {
-        text(content, "Verbruik -- kWh  ·  Opwek -- kWh  ·  Teruglevering -- kWh  ·  Gas -- m³",
-             &ui_font_14, col_muted);
+        const PanelEnergyFlow &fl = en.flow;
+        char b_home[24], b_sol[24], b_ret[24], b_gas[24], line[160];
+        format_dutch_metric(fl.has_home_kwh, fl.home_kwh, "kWh", false, b_home, sizeof(b_home));
+        format_dutch_metric(fl.has_solar_kwh, fl.solar_kwh, "kWh", false, b_sol, sizeof(b_sol));
+        format_dutch_metric(fl.has_return_kwh, fl.return_kwh, "kWh", false, b_ret, sizeof(b_ret));
+        format_dutch_metric(fl.has_gas_m3, fl.gas_m3, "m³", true, b_gas, sizeof(b_gas));
+        std::snprintf(line, sizeof(line), "Verbruik %s  ·  Opwek %s  ·  Terug %s  ·  Gas %s",
+                      b_home, b_sol, b_ret, b_gas);
+        text(content, line, &ui_font_14, col_muted);
     }
 
     // 2 favorite individual energy meters (read-only on ambient, editable on Energy -> Apparaten).
@@ -1682,6 +1963,7 @@ void ambient(lv_obj_t *body, bool portrait) {
         if (!en.device_favorite[i]) continue;
         char fbuf[168], vbuf[48];
         format_state(en.devices[i], vbuf, sizeof(vbuf));
+        to_dutch_decimal(vbuf);
         std::snprintf(fbuf, sizeof(fbuf), LV_SYMBOL_CHARGE " %.96s: %s", en.devices[i].name, vbuf);
         text(fav_row, fbuf, &ui_font_16, col_text);
         ++fav_shown;
@@ -1877,6 +2159,10 @@ void ui_timer(lv_timer_t *) {
     if (current != Page::Ambient && !dialog_light_id[0] &&
         idle_expired(lv_tick_get(), last_touch, idle_ms)) {
         current = Page::Ambient;
+        if (energy_period_idx > 1) {
+            energy_period_idx = 1;
+            panel_set_energy_period("day");
+        }
         ESP_LOGI("ui", "event=idle_ambient");
         render();
     }
