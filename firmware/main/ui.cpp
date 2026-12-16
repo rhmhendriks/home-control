@@ -3,6 +3,8 @@
 #include "lvgl.h"
 #include "navigation.h"
 #include "panel_service.h"
+#include "ui_fonts.h"
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -43,6 +45,8 @@ bool pending_rerender;
 char selected_ssid[33]{};
 char dialog_light_id[129]{};
 bool dialog_color_mode;
+int energy_tab;      // 0 = Stromen, 1 = Apparaten
+bool energy_today;   // false = Nu, true = Vandaag
 lv_obj_t *status_label;
 lv_obj_t *first_field;
 lv_obj_t *secret_field;
@@ -85,7 +89,7 @@ void style_card(lv_obj_t *obj, bool active = false) {
 }
 
 /** Create a foreground label at the requested font size and color. */
-lv_obj_t *text(lv_obj_t *parent, const char *value, const lv_font_t *font = &lv_font_montserrat_16,
+lv_obj_t *text(lv_obj_t *parent, const char *value, const lv_font_t *font = &ui_font_16,
                uint32_t hex = col_text) {
     lv_obj_t *label = lv_label_create(parent);
     lv_label_set_text(label, value ? value : "");
@@ -125,7 +129,7 @@ lv_obj_t *button(lv_obj_t *parent, const char *caption, lv_event_cb_t callback,
     lv_obj_set_style_border_color(obj, lv_color_hex(primary ? col_accent : col_card_border), 0);
     lv_obj_set_style_shadow_width(obj, 0, 0);
     lv_obj_add_event_cb(obj, callback, LV_EVENT_CLICKED, arg);
-    lv_obj_center(text(obj, caption, &lv_font_montserrat_16, col_text));
+    lv_obj_center(text(obj, caption, &ui_font_16, col_text));
     return obj;
 }
 
@@ -139,7 +143,7 @@ lv_obj_t *power_button(lv_obj_t *parent, bool active, lv_event_cb_t callback, vo
     lv_obj_set_style_border_color(obj, lv_color_hex(active ? col_accent : col_card_border), 0);
     lv_obj_set_style_shadow_width(obj, 0, 0);
     lv_obj_add_event_cb(obj, callback, LV_EVENT_CLICKED, arg);
-    lv_obj_center(text(obj, LV_SYMBOL_POWER, &lv_font_montserrat_16, active ? col_accent : col_text));
+    lv_obj_center(text(obj, LV_SYMBOL_POWER, &ui_font_16, active ? col_accent : col_text));
     return obj;
 }
 
@@ -167,7 +171,7 @@ lv_obj_t *input_field(lv_obj_t *parent, const char *placeholder, const char *ini
     lv_textarea_set_password_mode(ta, secret);
     lv_obj_set_style_bg_color(ta, lv_color_hex(0x181B20), 0);
     lv_obj_set_style_text_color(ta, lv_color_hex(col_text), 0);
-    lv_obj_set_style_text_font(ta, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_font(ta, &ui_font_16, 0);
     lv_obj_set_style_border_color(ta, lv_color_hex(col_card_border), 0);
     lv_obj_set_style_border_color(ta, lv_color_hex(col_accent), LV_STATE_FOCUSED);
     lv_obj_set_style_border_width(ta, 1, 0);
@@ -223,12 +227,12 @@ void populate_wifi_list() {
     if (!wifi_list) return;
     lv_obj_clean(wifi_list);
     if (snapshot.wifi_scanning && snapshot.wifi_network_count == 0) {
-        text(wifi_list, "Netwerken scannen...", &lv_font_montserrat_16, col_muted);
+        text(wifi_list, "Netwerken scannen...", &ui_font_16, col_muted);
         return;
     }
     if (snapshot.wifi_network_count == 0) {
         lv_obj_t *empty = text(wifi_list, "Geen netwerken gevonden. Tik op Scan of vul SSID handmatig in.",
-                               &lv_font_montserrat_14, col_muted);
+                               &ui_font_14, col_muted);
         lv_obj_set_width(empty, LV_PCT(100));
         lv_label_set_long_mode(empty, LV_LABEL_LONG_WRAP);
         return;
@@ -247,14 +251,14 @@ void populate_wifi_list() {
         lv_obj_set_flex_align(item, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_add_event_cb(item, select_wifi_network, LV_EVENT_CLICKED, reinterpret_cast<void *>(i));
 
-        lv_obj_t *name_lbl = text(item, net.ssid, &lv_font_montserrat_16, selected ? col_accent : col_text);
+        lv_obj_t *name_lbl = text(item, net.ssid, &ui_font_16, selected ? col_accent : col_text);
         lv_obj_set_flex_grow(name_lbl, 1);
         lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_DOT);
 
         char meta[32];
         const char *strength = net.rssi >= -55 ? "Sterk" : net.rssi >= -70 ? "Goed" : "Zwak";
         std::snprintf(meta, sizeof(meta), "%s · %s", net.open ? "Open" : "Beveiligd", strength);
-        text(item, meta, &lv_font_montserrat_14, col_muted);
+        text(item, meta, &ui_font_14, col_muted);
     }
 }
 
@@ -308,13 +312,6 @@ void activate_scene(lv_event_t *event) {
     if (index < snapshot.entity_count && index < 72) {
         panel_trigger_action(snapshot.entities[index].id, "turn_on");
     }
-    last_touch = lv_tick_get();
-}
-
-/** Track slider press/release so background polls do not interrupt dragging. */
-void slider_press_cb(lv_event_t *event) {
-    const lv_event_code_t code = lv_event_get_code(event);
-    slider_dragging = (code == LV_EVENT_PRESSED);
     last_touch = lv_tick_get();
 }
 
@@ -439,6 +436,29 @@ void media_action(lv_event_t *event) {
     last_touch = lv_tick_get();
 }
 
+/** Switch Energy page tabs (Stromen / Apparaten). */
+void select_energy_tab(lv_event_t *event) {
+    energy_tab = static_cast<int>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
+    render();
+    last_touch = lv_tick_get();
+}
+
+/** Switch Energy flow period (Nu / Vandaag). */
+void select_energy_period(lv_event_t *event) {
+    energy_today = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)) != 0;
+    render();
+    last_touch = lv_tick_get();
+}
+
+/** Toggle one of the 2 ambient favorite energy devices directly from the Energy page. */
+void toggle_energy_fav_cb(lv_event_t *event) {
+    const auto idx = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    if (idx < snapshot.energy.device_count && idx < 8) {
+        panel_trigger_action(snapshot.energy.devices[idx].id, "toggle_energy_favorite");
+    }
+    last_touch = lv_tick_get();
+}
+
 /** Trigger a manual dashboard refresh from Home. */
 void refresh_home(lv_event_t *) {
     panel_request_refresh();
@@ -521,10 +541,10 @@ void wizard() {
                                 : snapshot.stage == PanelStage::HaConnecting ? "Home Assistant verbinden..."
                                                                              : "Scherm koppelen...";
 
-    text(content, step_label, &lv_font_montserrat_14, col_accent);
-    text(content, title, &lv_font_montserrat_28, col_text);
+    text(content, step_label, &ui_font_14, col_accent);
+    text(content, title, &ui_font_28, col_text);
 
-    status_label = text(content, snapshot.message, &lv_font_montserrat_16, col_muted);
+    status_label = text(content, snapshot.message, &ui_font_16, col_muted);
     lv_obj_set_width(status_label, LV_PCT(100));
     lv_label_set_long_mode(status_label, LV_LABEL_LONG_WRAP);
 
@@ -556,7 +576,7 @@ void wizard() {
                                     portrait ? 190 : LV_PCT(100), 8);
         lv_obj_t *net_head = row(net_pane, LV_PCT(100), LV_SIZE_CONTENT, 8);
         lv_obj_set_flex_align(net_head, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        text(net_head, "Beschikbare netwerken (2,4 GHz)", &lv_font_montserrat_16, col_text);
+        text(net_head, "Beschikbare netwerken (2,4 GHz)", &ui_font_16, col_text);
         lv_obj_t *scan_btn = button(net_head, LV_SYMBOL_REFRESH " Scan", rescan_wifi, nullptr, false);
         lv_obj_set_size(scan_btn, 108, 36);
 
@@ -567,7 +587,7 @@ void wizard() {
 
         lv_obj_t *form_pane = column(top, portrait ? LV_PCT(100) : LV_PCT(48),
                                      portrait ? LV_SIZE_CONTENT : LV_PCT(100), 10);
-        text(form_pane, "Gekozen netwerk", &lv_font_montserrat_16, col_text);
+        text(form_pane, "Gekozen netwerk", &ui_font_16, col_text);
         first_field = input_field(form_pane, "Kies links of typ SSID", selected_ssid, false, focus_field);
 
         lv_obj_t *pass_row = row(form_pane, LV_PCT(100), LV_SIZE_CONTENT, 8);
@@ -589,7 +609,7 @@ void wizard() {
         lv_obj_t *hint = text(
             content,
             "Ga in HA naar Instellingen > Apparaten & diensten > Home Control Center > Configureren > Koppelcode aanmaken.",
-            &lv_font_montserrat_14, col_muted);
+            &ui_font_14, col_muted);
         lv_obj_set_width(hint, LV_PCT(100));
         lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
 
@@ -627,19 +647,19 @@ void wizard() {
             lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
             lv_obj_set_style_pad_row(card, 4, 0);
             lv_obj_add_event_cb(card, choose_profile, LV_EVENT_CLICKED, reinterpret_cast<void *>(i));
-            text(card, snapshot.profiles[i].name, &lv_font_montserrat_20, col_text);
+            text(card, snapshot.profiles[i].name, &ui_font_20, col_text);
             char sub[128];
             std::snprintf(sub, sizeof(sub), "Kamer: %s",
                           snapshot.profiles[i].area[0] ? snapshot.profiles[i].area : "Onbekend");
-            text(card, sub, &lv_font_montserrat_14, col_accent);
+            text(card, sub, &ui_font_14, col_accent);
         }
         if (snapshot.profile_count == 0) {
             lv_obj_t *empty = column(list, LV_PCT(100), LV_SIZE_CONTENT, 6);
             style_card(empty);
-            text(empty, "Geen ongekoppelde schermen beschikbaar", &lv_font_montserrat_20, col_text);
+            text(empty, "Geen ongekoppelde schermen beschikbaar", &ui_font_20, col_text);
             text(empty,
                  "Voeg eerst een schermprofiel toe in Home Assistant (of trek een bestaande koppeling in) en maak een nieuwe koppelcode aan.",
-                 &lv_font_montserrat_14, col_muted);
+                 &ui_font_14, col_muted);
         }
 
         lv_obj_t *footer = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
@@ -654,10 +674,10 @@ void light_section(lv_obj_t *parent, bool portrait) {
     for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
         if (snapshot.groups[i] == PanelGroup::Light) ++count;
     }
-    text(parent, "Licht", &lv_font_montserrat_20, col_text);
+    text(parent, "Licht", &ui_font_20, col_text);
     if (count == 0) {
         text(parent, "Geen verlichting toegewezen aan deze kamer in Home Assistant.",
-             &lv_font_montserrat_14, col_muted);
+             &ui_font_14, col_muted);
         return;
     }
 
@@ -687,13 +707,13 @@ void light_section(lv_obj_t *parent, bool portrait) {
 
         lv_obj_t *meta = column(head, 0, LV_SIZE_CONTENT, 2);
         lv_obj_set_flex_grow(meta, 1);
-        lv_obj_t *name_lbl = text(meta, e.name, &lv_font_montserrat_16, col_text);
+        lv_obj_t *name_lbl = text(meta, e.name, &ui_font_16, col_text);
         lv_obj_set_width(name_lbl, LV_PCT(100));
         lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_DOT);
 
         char state_buf[64];
         format_state(e, state_buf, sizeof(state_buf));
-        text(meta, state_buf, &lv_font_montserrat_14, is_on ? col_accent : col_muted);
+        text(meta, state_buf, &ui_font_14, is_on ? col_accent : col_muted);
 
         power_button(head, is_on, toggle_entity, reinterpret_cast<void *>(i));
 
@@ -709,7 +729,7 @@ void light_section(lv_obj_t *parent, bool portrait) {
             lv_obj_add_event_cb(sl, light_brightness_cb, LV_EVENT_RELEASED, reinterpret_cast<void *>(i));
             char bbuf[16];
             std::snprintf(bbuf, sizeof(bbuf), "%d%%", bri);
-            text(srow, bbuf, &lv_font_montserrat_14, col_muted);
+            text(srow, bbuf, &ui_font_14, col_muted);
         }
 
         // Color / Kelvin detail trigger only when CT or color is supported.
@@ -745,8 +765,8 @@ void light_section(lv_obj_t *parent, bool portrait) {
             } else {
                 std::snprintf(dbuf, sizeof(dbuf), "Wit / Kleur");
             }
-            text(left, dbuf, &lv_font_montserrat_14, col_text);
-            text(det, LV_SYMBOL_RIGHT, &lv_font_montserrat_14, col_muted);
+            text(left, dbuf, &ui_font_14, col_text);
+            text(det, LV_SYMBOL_RIGHT, &ui_font_14, col_muted);
         }
     }
 }
@@ -759,7 +779,7 @@ void entity_section(lv_obj_t *parent, const char *heading, PanelGroup group, boo
     }
     if (count == 0) return;
 
-    text(parent, heading, &lv_font_montserrat_20, col_text);
+    text(parent, heading, &ui_font_20, col_text);
 
     lv_obj_t *grid = lv_obj_create(parent);
     clear_box(grid);
@@ -782,14 +802,14 @@ void entity_section(lv_obj_t *parent, const char *heading, PanelGroup group, boo
 
         lv_obj_t *meta = column(tile, 0, LV_SIZE_CONTENT, 4);
         lv_obj_set_flex_grow(meta, 1);
-        lv_obj_t *name_lbl = text(meta, e.name, &lv_font_montserrat_16,
+        lv_obj_t *name_lbl = text(meta, e.name, &ui_font_16,
                                   unavailable ? col_muted : col_text);
         lv_obj_set_width(name_lbl, LV_PCT(100));
         lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_DOT);
 
         char state_buf[128];
         format_state(e, state_buf, sizeof(state_buf));
-        lv_obj_t *state_lbl = text(meta, state_buf, &lv_font_montserrat_14,
+        lv_obj_t *state_lbl = text(meta, state_buf, &ui_font_14,
                                    (is_switch && is_on) ? col_accent : col_muted);
         lv_obj_set_width(state_lbl, LV_PCT(100));
         lv_label_set_long_mode(state_lbl, LV_LABEL_LONG_DOT);
@@ -845,7 +865,7 @@ void render_light_dialog() {
     // Dialog header
     lv_obj_t *top = row(dlg, LV_PCT(100), LV_SIZE_CONTENT, 10);
     lv_obj_set_flex_align(top, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_t *title_lbl = text(top, e.name, &lv_font_montserrat_24, col_text);
+    lv_obj_t *title_lbl = text(top, e.name, &ui_font_24, col_text);
     lv_obj_set_flex_grow(title_lbl, 1);
     lv_label_set_long_mode(title_lbl, LV_LABEL_LONG_DOT);
     lv_obj_t *close_btn = button(top, LV_SYMBOL_CLOSE, close_light_dialog, nullptr, false);
@@ -854,13 +874,13 @@ void render_light_dialog() {
     // Power row
     lv_obj_t *prow = row(dlg, LV_PCT(100), LV_SIZE_CONTENT, 12);
     lv_obj_set_flex_align(prow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    text(prow, "Ingeschakeld", &lv_font_montserrat_16, col_muted);
+    text(prow, "Ingeschakeld", &ui_font_16, col_muted);
     lv_obj_t *pbtn = button(prow, is_on ? "Aan" : "Uit", toggle_entity, reinterpret_cast<void *>(idx), is_on);
     lv_obj_set_size(pbtn, 108, 40);
 
     // Brightness slider
     if (can_dim) {
-        text(dlg, "Helderheid", &lv_font_montserrat_16, col_text);
+        text(dlg, "Helderheid", &ui_font_16, col_text);
         lv_obj_t *srow = row(dlg, LV_PCT(100), LV_SIZE_CONTENT, 12);
         lv_obj_set_flex_align(srow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         const int bri = (e.brightness >= 1 && e.brightness <= 100) ? e.brightness : (is_on ? 100 : 1);
@@ -871,7 +891,7 @@ void render_light_dialog() {
         lv_obj_add_event_cb(sl, light_brightness_cb, LV_EVENT_RELEASED, reinterpret_cast<void *>(idx));
         char bbuf[16];
         std::snprintf(bbuf, sizeof(bbuf), "%d%%", bri);
-        text(srow, bbuf, &lv_font_montserrat_16, col_accent);
+        text(srow, bbuf, &ui_font_16, col_accent);
     }
 
     // Mode tabs when both CT and Color are supported
@@ -885,7 +905,7 @@ void render_light_dialog() {
 
     // Color swatches OR per-entity Kelvin slider
     if (can_color && (!can_ct || dialog_color_mode)) {
-        text(dlg, "Kleur", &lv_font_montserrat_16, col_text);
+        text(dlg, "Kleur", &ui_font_16, col_text);
         lv_obj_t *swatches = lv_obj_create(dlg);
         clear_box(swatches);
         lv_obj_set_width(swatches, LV_PCT(100));
@@ -909,7 +929,7 @@ void render_light_dialog() {
         const int max_k = (e.max_kelvin > min_k) ? static_cast<int>(e.max_kelvin) : 6500;
         const int cur_k = (e.kelvin >= min_k && e.kelvin <= max_k) ? static_cast<int>(e.kelvin)
                                                                    : (min_k + max_k) / 2;
-        text(dlg, "Kleurtemperatuur", &lv_font_montserrat_16, col_text);
+        text(dlg, "Kleurtemperatuur", &ui_font_16, col_text);
         lv_obj_t *krow = row(dlg, LV_PCT(100), LV_SIZE_CONTENT, 12);
         lv_obj_set_flex_align(krow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_t *sl = accent_slider(krow, min_k, max_k, cur_k);
@@ -919,11 +939,11 @@ void render_light_dialog() {
         lv_obj_add_event_cb(sl, light_kelvin_cb, LV_EVENT_RELEASED, reinterpret_cast<void *>(idx));
         char kbuf[24];
         std::snprintf(kbuf, sizeof(kbuf), "%d K", cur_k);
-        text(krow, kbuf, &lv_font_montserrat_16, col_accent);
+        text(krow, kbuf, &ui_font_16, col_accent);
 
         char range_buf[48];
         std::snprintf(range_buf, sizeof(range_buf), "Warm wit (%d K)  —  Koel wit (%d K)", min_k, max_k);
-        text(dlg, range_buf, &lv_font_montserrat_14, col_muted);
+        text(dlg, range_buf, &ui_font_14, col_muted);
     }
 
     lv_obj_t *done = button(dlg, "Gereed", close_light_dialog, nullptr, true);
@@ -944,9 +964,9 @@ void home(lv_obj_t *body, bool portrait) {
     char heading_buf[110];
     std::snprintf(heading_buf, sizeof(heading_buf), "%s.",
                   snapshot.area[0] ? snapshot.area : (snapshot.display_name[0] ? snapshot.display_name : "Home"));
-    text(title_col, heading_buf, &lv_font_montserrat_28, col_text);
+    text(title_col, heading_buf, &ui_font_28, col_text);
     if (snapshot.display_name[0] && std::strcmp(snapshot.display_name, snapshot.area) != 0) {
-        text(title_col, snapshot.display_name, &lv_font_montserrat_14, col_accent);
+        text(title_col, snapshot.display_name, &ui_font_14, col_accent);
     }
 
     lv_obj_t *header_right = row(header, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 10);
@@ -958,7 +978,7 @@ void home(lv_obj_t *body, bool portrait) {
     lv_obj_set_style_radius(badge, 12, 0);
     lv_obj_set_style_pad_ver(badge, 6, 0);
     lv_obj_set_style_pad_hor(badge, 12, 0);
-    text(badge, snapshot.stale ? "Offline" : "Verbonden", &lv_font_montserrat_14,
+    text(badge, snapshot.stale ? "Offline" : "Verbonden", &ui_font_14,
          snapshot.stale ? col_warn_text : col_accent);
 
     lv_obj_t *refresh_btn = button(header_right, LV_SYMBOL_REFRESH, refresh_home, nullptr, false);
@@ -975,7 +995,7 @@ void home(lv_obj_t *body, bool portrait) {
         lv_obj_t *wtxt = text(warn,
                               snapshot.message[0] ? snapshot.message
                                                   : "Verbinding verbroken - gegevens zijn mogelijk verouderd.",
-                              &lv_font_montserrat_14, col_warn_text);
+                              &ui_font_14, col_warn_text);
         lv_obj_set_width(wtxt, LV_PCT(100));
         lv_label_set_long_mode(wtxt, LV_LABEL_LONG_WRAP);
     }
@@ -1001,8 +1021,8 @@ void home(lv_obj_t *body, bool portrait) {
             style_card(card);
             char val[128];
             format_state(w, val, sizeof(val));
-            text(card, val, &lv_font_montserrat_24, col_accent);
-            lv_obj_t *lbl = text(card, w.name, &lv_font_montserrat_14, col_muted);
+            text(card, val, &ui_font_24, col_accent);
+            lv_obj_t *lbl = text(card, w.name, &ui_font_14, col_muted);
             lv_obj_set_width(lbl, LV_PCT(100));
             lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
         }
@@ -1020,18 +1040,18 @@ void home(lv_obj_t *body, bool portrait) {
 
         lv_obj_t *meta = column(mtop, 0, LV_SIZE_CONTENT, 2);
         lv_obj_set_flex_grow(meta, 1);
-        text(meta, mp.base.name, &lv_font_montserrat_14, col_accent);
+        text(meta, mp.base.name, &ui_font_14, col_accent);
         char headline[128];
         if (mp.title[0]) {
             std::snprintf(headline, sizeof(headline), "%s", mp.title);
         } else {
             format_state(mp.base, headline, sizeof(headline));
         }
-        lv_obj_t *hl = text(meta, headline, &lv_font_montserrat_20, col_text);
+        lv_obj_t *hl = text(meta, headline, &ui_font_20, col_text);
         lv_obj_set_width(hl, LV_PCT(100));
         lv_label_set_long_mode(hl, LV_LABEL_LONG_DOT);
         if (mp.artist[0]) {
-            lv_obj_t *art = text(meta, mp.artist, &lv_font_montserrat_14, col_muted);
+            lv_obj_t *art = text(meta, mp.artist, &ui_font_14, col_muted);
             lv_obj_set_width(art, LV_PCT(100));
             lv_label_set_long_mode(art, LV_LABEL_LONG_DOT);
         }
@@ -1044,7 +1064,7 @@ void home(lv_obj_t *body, bool portrait) {
         if (mp.volume >= 0) {
             lv_obj_t *vrow = row(card, LV_PCT(100), LV_SIZE_CONTENT, 12);
             lv_obj_set_flex_align(vrow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-            text(vrow, LV_SYMBOL_VOLUME_MAX, &lv_font_montserrat_16, col_muted);
+            text(vrow, LV_SYMBOL_VOLUME_MAX, &ui_font_16, col_muted);
             lv_obj_t *vsl = accent_slider(vrow, 0, 100, mp.volume);
             lv_obj_set_flex_grow(vsl, 1);
             lv_obj_add_event_cb(vsl, media_volume_cb, LV_EVENT_PRESSED, nullptr);
@@ -1052,7 +1072,7 @@ void home(lv_obj_t *body, bool portrait) {
             lv_obj_add_event_cb(vsl, media_volume_cb, LV_EVENT_RELEASED, nullptr);
             char vbuf[16];
             std::snprintf(vbuf, sizeof(vbuf), "%d%%", static_cast<int>(mp.volume));
-            text(vrow, vbuf, &lv_font_montserrat_14, col_muted);
+            text(vrow, vbuf, &ui_font_14, col_muted);
         }
     }
 
@@ -1062,7 +1082,7 @@ void home(lv_obj_t *body, bool portrait) {
         if (snapshot.groups[i] == PanelGroup::Scene) ++scene_count;
     }
     if (scene_count > 0) {
-        text(content, "Scènes", &lv_font_montserrat_20, col_text);
+        text(content, "Scènes", &ui_font_20, col_text);
         lv_obj_t *chips = lv_obj_create(content);
         clear_box(chips);
         lv_obj_set_width(chips, LV_PCT(100));
@@ -1086,35 +1106,229 @@ void home(lv_obj_t *body, bool portrait) {
     entity_section(content, "Apparaten", PanelGroup::Device, false, portrait);
 }
 
-/** Render the ambient view (kept as-is per user request). */
+/** Format a numeric energy value compactly with unit, or "--" if absent. */
+void format_metric(bool has, float val, const char *unit, int decimals, char *out, size_t cap) {
+    if (!has) {
+        std::snprintf(out, cap, "-- %s", unit);
+        return;
+    }
+    if (decimals == 0) {
+        std::snprintf(out, cap, "%.0f %s", static_cast<double>(val), unit);
+    } else if (decimals == 1) {
+        std::snprintf(out, cap, "%.1f %s", static_cast<double>(val), unit);
+    } else {
+        std::snprintf(out, cap, "%.2f %s", static_cast<double>(val), unit);
+    }
+}
+
+/** Render a single circular Energy node (used on both Ambient and Energy Flow). */
+lv_obj_t *energy_circle(lv_obj_t *parent, int diameter, uint32_t accent,
+                        const char *value_str, const char *label_str, bool bubble) {
+    lv_obj_t *gauge = lv_obj_create(parent);
+    clear_box(gauge);
+    lv_obj_set_size(gauge, diameter, diameter);
+    lv_obj_set_style_bg_color(gauge, lv_color_hex(0x141518), 0);
+    lv_obj_set_style_bg_opa(gauge, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(gauge, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_border_width(gauge, 3, 0);
+    lv_obj_set_style_border_color(gauge, lv_color_hex(accent), 0);
+    if (bubble) lv_obj_set_event_bubble(gauge, true);
+
+    const lv_font_t *val_font = diameter >= 176 ? &ui_font_24 : (diameter >= 140 ? &ui_font_20 : &ui_font_16);
+    lv_obj_t *val_lbl = text(gauge, value_str, val_font, col_text);
+    lv_obj_set_width(val_lbl, diameter - 20);
+    lv_obj_set_style_text_align(val_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(val_lbl, LV_LABEL_LONG_DOT);
+    lv_obj_align(val_lbl, LV_ALIGN_CENTER, 0, -12);
+
+    lv_obj_t *name_lbl = text(gauge, label_str, &ui_font_14, col_muted);
+    lv_obj_set_width(name_lbl, diameter - 24);
+    lv_obj_set_style_text_align(name_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_DOT);
+    lv_obj_align(name_lbl, LV_ALIGN_CENTER, 0, 16);
+    return gauge;
+}
+
+/** Render the Energy page matching prototype/app.js (Stromen + Apparaten with favorite toggle). */
+void energy_page(lv_obj_t *body, bool portrait) {
+    lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100), 16);
+    lv_obj_set_style_pad_all(content, 24, 0);
+    lv_obj_set_scrollable(content, true);
+
+    // Header + Stromen / Apparaten tabs
+    lv_obj_t *header = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
+    lv_obj_set_flex_align(header, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    text(header, "Energie.", &ui_font_28, col_text);
+    lv_obj_t *tabs = row(header, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 10);
+    lv_obj_t *t_flow = button(tabs, "Stromen", select_energy_tab, reinterpret_cast<void *>(0), energy_tab == 0);
+    lv_obj_t *t_devs = button(tabs, "Apparaten", select_energy_tab, reinterpret_cast<void *>(1), energy_tab == 1);
+    lv_obj_set_width(t_flow, 130);
+    lv_obj_set_width(t_devs, 140);
+
+    const PanelEnergy &en = snapshot.energy;
+    const PanelEnergyFlow &fl = en.flow;
+
+    if (energy_tab == 0) {
+        // Nu / Vandaag period selector
+        lv_obj_t *prow = row(content, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 10);
+        lv_obj_t *b_now = button(prow, "Nu", select_energy_period, reinterpret_cast<void *>(0), !energy_today);
+        lv_obj_t *b_day = button(prow, "Vandaag", select_energy_period, reinterpret_cast<void *>(1), energy_today);
+        lv_obj_set_width(b_now, 100);
+        lv_obj_set_width(b_day, 120);
+
+        // HA-style flow diagram: Solar (top), Grid (bottom-left), Home (bottom-right)
+        lv_obj_t *diag = column(content, LV_PCT(100), LV_SIZE_CONTENT, 14);
+        style_card(diag);
+        lv_obj_set_style_pad_ver(diag, 20, 0);
+        lv_obj_set_flex_align(diag, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+        char solar_val[32], grid_val[32], home_val[32];
+        const char *grid_label = "Netafname";
+        uint32_t grid_color = 0xC9978A;
+        if (!energy_today) {
+            format_metric(fl.has_solar_w, fl.solar_w, "W", 0, solar_val, sizeof(solar_val));
+            if (fl.has_grid_w && fl.grid_w < 0.0f) {
+                grid_label = "Teruglevering";
+                grid_color = 0x94C8B7;
+                format_metric(true, std::fabs(fl.grid_w), "W", 0, grid_val, sizeof(grid_val));
+            } else {
+                format_metric(fl.has_grid_w, fl.grid_w, "W", 0, grid_val, sizeof(grid_val));
+            }
+            format_metric(fl.has_home_w, fl.home_w, "W", 0, home_val, sizeof(home_val));
+        } else {
+            format_metric(fl.has_solar_kwh, fl.solar_kwh, "kWh", 1, solar_val, sizeof(solar_val));
+            format_metric(fl.has_grid_kwh, fl.grid_kwh, "kWh", 1, grid_val, sizeof(grid_val));
+            const bool has_home_day = fl.has_grid_kwh || fl.has_solar_kwh;
+            float home_day = (fl.has_grid_kwh ? fl.grid_kwh : 0.0f) +
+                             (fl.has_solar_kwh ? fl.solar_kwh : 0.0f) -
+                             (fl.has_return_kwh ? fl.return_kwh : 0.0f);
+            if (home_day < 0.0f) home_day = 0.0f;
+            format_metric(has_home_day, home_day, "kWh", 1, home_val, sizeof(home_val));
+        }
+
+        const int diam = portrait ? 156 : 168;
+        energy_circle(diag, diam, 0xE0C38B, solar_val, "Opwek", false);
+
+        lv_obj_t *arrows = row(diag, portrait ? 320 : 420, LV_SIZE_CONTENT, 12);
+        lv_obj_set_flex_align(arrows, LV_FLEX_ALIGN_SPACE_AROUND, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        text(arrows, energy_today && fl.has_return_kwh ? "Teruglevering" : "↓", &ui_font_14, 0xE0C38B);
+        text(arrows, "↓", &ui_font_14, 0x94C8B7);
+
+        lv_obj_t *bottom = row(diag, portrait ? 420 : 540, LV_SIZE_CONTENT, 16);
+        lv_obj_set_flex_align(bottom, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        energy_circle(bottom, diam, grid_color, grid_val, grid_label, false);
+        text(bottom, (!energy_today && fl.has_grid_w && fl.grid_w < 0.0f) ? "←" : "→", &ui_font_24, grid_color);
+        energy_circle(bottom, diam, 0x94C8B7, home_val, "Woning", false);
+
+        // Summary stats card
+        lv_obj_t *summary = column(content, LV_PCT(100), LV_SIZE_CONTENT, 10);
+        style_card(summary);
+        auto add_line = [&](const char *lbl, const char *val) {
+            lv_obj_t *r = row(summary, LV_PCT(100), LV_SIZE_CONTENT, 8);
+            lv_obj_set_flex_align(r, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            text(r, lbl, &ui_font_16, col_muted);
+            text(r, val, &ui_font_16, col_text);
+        };
+        char buf[32];
+        format_metric(fl.has_grid_kwh, fl.grid_kwh, "kWh", 2, buf, sizeof(buf));
+        add_line("Netafname vandaag", buf);
+        format_metric(fl.has_solar_kwh, fl.solar_kwh, "kWh", 2, buf, sizeof(buf));
+        add_line("Zonne-opwek vandaag", buf);
+        format_metric(fl.has_return_kwh, fl.return_kwh, "kWh", 2, buf, sizeof(buf));
+        add_line("Teruglevering vandaag", buf);
+        if (fl.has_cost_eur) std::snprintf(buf, sizeof(buf), "€ %.2f", static_cast<double>(fl.cost_eur));
+        else std::snprintf(buf, sizeof(buf), "--");
+        add_line("Kosten vandaag", buf);
+        format_metric(fl.has_gas_m3, fl.gas_m3, "m³", 2, buf, sizeof(buf));
+        add_line("Gas vandaag", buf);
+    } else {
+        // Apparaten tab: up to 8 individual energy meters with live star toggle for 2 ambient favorites.
+        text(content, "Kies maximaal 2 favorieten (★) die op het rustscherm getoond worden.",
+             &ui_font_14, col_muted);
+        if (en.device_count == 0) {
+            lv_obj_t *empty = column(content, LV_PCT(100), LV_SIZE_CONTENT, 6);
+            style_card(empty);
+            text(empty, "Nog geen energiemeters ingesteld", &ui_font_20, col_text);
+            text(empty,
+                 "Ga in Home Assistant naar Home Control Center → Configureren → Energie-instellingen om verbruikers en cirkels toe te voegen.",
+                 &ui_font_14, col_muted);
+            return;
+        }
+        for (size_t i = 0; i < en.device_count && i < 8; ++i) {
+            const PanelEntity &dev = en.devices[i];
+            const bool fav = en.device_favorite[i];
+            lv_obj_t *card = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
+            style_card(card, fav);
+            lv_obj_set_flex_align(card, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+            lv_obj_t *left = column(card, 0, LV_SIZE_CONTENT, 2);
+            lv_obj_set_flex_grow(left, 1);
+            lv_obj_t *name_lbl = text(left, dev.name, &ui_font_16, col_text);
+            lv_obj_set_width(name_lbl, LV_PCT(100));
+            lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_DOT);
+            text(left, fav ? "Favoriet op rustscherm" : "Verbruiker", &ui_font_14,
+                 fav ? col_accent : col_muted);
+
+            char vbuf[64];
+            format_state(dev, vbuf, sizeof(vbuf));
+            text(card, vbuf, &ui_font_20, col_text);
+
+            lv_obj_t *star = button(card, fav ? "★" : "☆", toggle_energy_fav_cb,
+                                    reinterpret_cast<void *>(i), fav);
+            lv_obj_set_size(star, 52, 44);
+        }
+    }
+}
+
+/** Render the ambient screen with configurable 2-6 Energy circles, layouts, daily stats, and 2 favorites. */
 void ambient(lv_obj_t *body, bool portrait) {
     lv_obj_set_clickable(body, true);
     lv_obj_add_event_cb(body, select_page, LV_EVENT_CLICKED,
                         reinterpret_cast<void *>(static_cast<uintptr_t>(Page::Home)));
-    lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100));
+    lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100), 10);
     lv_obj_set_style_pad_all(content, 24, 0);
     lv_obj_set_event_bubble(content, true);
+
     lv_obj_t *header = lv_obj_create(content);
     clear_box(header);
-    lv_obj_set_size(header, LV_PCT(100), 92);
+    lv_obj_set_size(header, LV_PCT(100), 86);
     lv_obj_set_flex_flow(header, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(header, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
     lv_obj_set_event_bubble(header, true);
-    lv_obj_t *clock = column(header, LV_PCT(33), LV_SIZE_CONTENT);
-    lv_obj_t *agenda = column(header, LV_PCT(34), LV_SIZE_CONTENT);
-    lv_obj_t *weather = column(header, LV_PCT(26), LV_SIZE_CONTENT);
+    lv_obj_t *clock = column(header, LV_PCT(33), LV_SIZE_CONTENT, 4);
+    lv_obj_t *agenda = column(header, LV_PCT(34), LV_SIZE_CONTENT, 4);
+    lv_obj_t *weather = column(header, LV_PCT(26), LV_SIZE_CONTENT, 4);
     lv_obj_t *const sections[] = {clock, agenda, weather};
     for (lv_obj_t *section : sections) {
         lv_obj_set_event_bubble(section, true);
     }
-    text(clock, "--:--", &lv_font_montserrat_24);
-    text(clock, "Datum onbekend", &lv_font_montserrat_14);
-    text(agenda, "Agenda", &lv_font_montserrat_24);
-    text(agenda, "Niet beschikbaar", &lv_font_montserrat_14);
-    text(weather, "-- °C", &lv_font_montserrat_24);
-    text(weather, "Buitenweer onbekend", &lv_font_montserrat_14);
-    text(content, "Binnenklimaat: -- °C  ·  -- %", &lv_font_montserrat_14);
+    text(clock, "--:--", &ui_font_28);
+    text(clock, "Datum onbekend", &ui_font_14, col_muted);
+    text(agenda, "Agenda", &ui_font_20);
+    text(agenda, "Niet beschikbaar", &ui_font_14, col_muted);
+    text(weather, "-- °C", &ui_font_24);
+    text(weather, "Buitenweer onbekend", &ui_font_14, col_muted);
+
+    // Show configured room top widgets (e.g. temperature & humidity) cleanly on ambient line if available.
+    char climate_line[340] = "Binnenklimaat: -- °C  ·  -- %";
+    size_t w_shown = 0;
+    char w_parts[2][160]{};
+    for (size_t i = 0; i < snapshot.entity_count && i < 72 && w_shown < 2; ++i) {
+        if (snapshot.groups[i] != PanelGroup::Widget) continue;
+        char vb[48];
+        format_state(snapshot.entities[i], vb, sizeof(vb));
+        std::snprintf(w_parts[w_shown], sizeof(w_parts[w_shown]), "%.96s: %s", snapshot.entities[i].name, vb);
+        ++w_shown;
+    }
+    if (w_shown == 1) {
+        std::snprintf(climate_line, sizeof(climate_line), "%s", w_parts[0]);
+    } else if (w_shown == 2) {
+        std::snprintf(climate_line, sizeof(climate_line), "%s  ·  %s", w_parts[0], w_parts[1]);
+    }
+    text(content, climate_line, &ui_font_16, col_accent);
+
+    // Dynamic 2..6 energy circles with configurable layout (auto, single_row, grid_2, grid_3).
     lv_obj_t *gauges = lv_obj_create(content);
     clear_box(gauges);
     lv_obj_set_width(gauges, LV_PCT(100));
@@ -1123,33 +1337,112 @@ void ambient(lv_obj_t *body, bool portrait) {
     lv_obj_set_flex_align(gauges, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
     lv_obj_set_event_bubble(gauges, true);
-    constexpr const char *values[] = {"-- W", "-- W", "-- W", "-- EUR"};
-    constexpr const char *labels[] = {"Verbruik", "Opwek", "Net", "Kosten vandaag"};
-    constexpr uint32_t accents[] = {0xb4a9d8, 0xe0c38b, 0xc9978a, 0x94c8b7};
-    const unsigned per_row = portrait ? 2 : 4;
-    for (unsigned first = 0; first < 4; first += per_row) {
+
+    constexpr uint32_t accents[6] = {0xB4A9D8, 0xE0C38B, 0xC9978A, 0x94C8B7, 0x8CB8D8, 0xD4A5C9};
+    const PanelEnergy &en = snapshot.energy;
+    const bool has_custom = (en.circle_count >= 2 && en.circle_count <= 6);
+    const unsigned count = has_custom ? static_cast<unsigned>(en.circle_count) : 4u;
+
+    unsigned per_row = 4;
+    if (std::strcmp(en.layout, "single_row") == 0) {
+        per_row = portrait ? (count > 3 ? 3 : count) : count;
+    } else if (std::strcmp(en.layout, "grid_2") == 0) {
+        per_row = 2;
+    } else if (std::strcmp(en.layout, "grid_3") == 0) {
+        per_row = count < 3 ? count : 3;
+    } else {
+        // Auto layout adapts cleanly to circle count & orientation.
+        if (portrait) {
+            per_row = (count >= 5) ? 3 : 2;
+        } else {
+            per_row = (count <= 4) ? count : 3;
+        }
+    }
+    if (per_row == 0) per_row = 1;
+    const unsigned rows = (count + per_row - 1) / per_row;
+
+    int diameter = 196;
+    if (portrait) {
+        if (per_row >= 3) diameter = 178;
+        else if (rows >= 3) diameter = 166;
+        else diameter = 204;
+    } else {
+        if (rows >= 3) diameter = 132;
+        else if (rows == 2) diameter = 166;
+        else if (per_row >= 6) diameter = 152;
+        else if (per_row == 5) diameter = 174;
+        else if (per_row <= 3) diameter = 216;
+        else diameter = 196;
+    }
+
+    constexpr const char *def_vals[4] = {"-- W", "-- W", "-- W", "-- €"};
+    constexpr const char *def_lbls[4] = {"Verbruik", "Opwek", "Net", "Kosten vandaag"};
+
+    for (unsigned first = 0; first < count; first += per_row) {
         lv_obj_t *r = lv_obj_create(gauges);
         clear_box(r);
-        lv_obj_set_size(r, LV_PCT(100), 208);
+        lv_obj_set_size(r, LV_PCT(100), diameter + 10);
         lv_obj_set_flex_flow(r, LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(r, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER,
                               LV_FLEX_ALIGN_CENTER);
         lv_obj_set_event_bubble(r, true);
-        for (unsigned i = first; i < first + per_row; ++i) {
-            lv_obj_t *gauge = lv_obj_create(r);
-            clear_box(gauge);
-            lv_obj_set_size(gauge, 196, 196);
-            lv_obj_set_style_radius(gauge, LV_RADIUS_CIRCLE, 0);
-            lv_obj_set_style_border_width(gauge, 3, 0);
-            lv_obj_set_style_border_color(gauge, lv_color_hex(accents[i]), 0);
-            lv_obj_set_event_bubble(gauge, true);
-            lv_obj_align(text(gauge, values[i], &lv_font_montserrat_24), LV_ALIGN_CENTER, 0, -13);
-            lv_obj_align(text(gauge, labels[i], &lv_font_montserrat_14), LV_ALIGN_CENTER, 0, 15);
+
+        const unsigned end = (first + per_row < count) ? (first + per_row) : count;
+        for (unsigned i = first; i < end; ++i) {
+            if (has_custom) {
+                char vbuf[64];
+                format_state(en.circles[i], vbuf, sizeof(vbuf));
+                energy_circle(r, diameter, accents[i % 6], vbuf, en.circles[i].name, true);
+            } else {
+                energy_circle(r, diameter, accents[i % 4], def_vals[i], def_lbls[i], true);
+            }
         }
     }
-    text(content, "Verbruik -- kWh    Opwek -- kWh\nTeruglevering -- kWh    Gas -- m3", &lv_font_montserrat_14);
-    text(content, "Favoriet 1: -- W    Favoriet 2: -- W", &lv_font_montserrat_14);
-    text(content, "Home Assistant offline  ·  geen gegevens beschikbaar", &lv_font_montserrat_14);
+
+    // Extra daily stats bar (up to 4 configured stats).
+    if (en.stat_count > 0) {
+        lv_obj_t *sbar = row(content, LV_PCT(100), LV_SIZE_CONTENT, 8);
+        lv_obj_set_flex_align(sbar, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_event_bubble(sbar, true);
+        for (size_t i = 0; i < en.stat_count && i < 4; ++i) {
+            lv_obj_t *sc = column(sbar, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 2);
+            lv_obj_set_flex_align(sc, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_set_event_bubble(sc, true);
+            char vbuf[64];
+            format_state(en.stats[i], vbuf, sizeof(vbuf));
+            text(sc, en.stats[i].name, &ui_font_14, col_muted);
+            text(sc, vbuf, &ui_font_20, col_text);
+        }
+    } else {
+        text(content, "Verbruik -- kWh  ·  Opwek -- kWh  ·  Teruglevering -- kWh  ·  Gas -- m³",
+             &ui_font_14, col_muted);
+    }
+
+    // 2 favorite individual energy meters (read-only on ambient, editable on Energy -> Apparaten).
+    lv_obj_t *fav_row = row(content, LV_PCT(100), LV_SIZE_CONTENT, 16);
+    lv_obj_set_flex_align(fav_row, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_event_bubble(fav_row, true);
+    size_t fav_shown = 0;
+    for (size_t i = 0; i < en.device_count && i < 8 && fav_shown < 2; ++i) {
+        if (!en.device_favorite[i]) continue;
+        char fbuf[168], vbuf[48];
+        format_state(en.devices[i], vbuf, sizeof(vbuf));
+        std::snprintf(fbuf, sizeof(fbuf), LV_SYMBOL_CHARGE " %.96s: %s", en.devices[i].name, vbuf);
+        text(fav_row, fbuf, &ui_font_16, col_text);
+        ++fav_shown;
+    }
+    if (fav_shown == 0) {
+        text(fav_row, "Favoriet 1: -- W  ·  Favoriet 2: -- W", &ui_font_14, col_muted);
+    }
+
+    char footer_line[160];
+    if (snapshot.stale) {
+        std::snprintf(footer_line, sizeof(footer_line), "Home Assistant offline  ·  gegevens mogelijk verouderd");
+    } else {
+        std::snprintf(footer_line, sizeof(footer_line), "Home Assistant verbonden  ·  %s",
+                      snapshot.area[0] ? snapshot.area : "Tik voor Home");
+    }
+    text(content, footer_line, &ui_font_14, col_muted);
 }
 
 /** Render secondary placeholder pages and the More/settings page with Portrait/Landscape toggle. */
@@ -1157,18 +1450,18 @@ void placeholder(lv_obj_t *body) {
     lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100), 16);
     lv_obj_set_style_pad_all(content, 24, 0);
     lv_obj_set_scrollable(content, true);
-    text(content, page_title(current), &lv_font_montserrat_28, col_text);
+    text(content, page_title(current), &ui_font_28, col_text);
     if (current != Page::More) {
-        text(content, "Deze pagina volgt in een volgende fase.", &lv_font_montserrat_16, col_muted);
+        text(content, "Deze pagina volgt in een volgende fase.", &ui_font_16, col_muted);
         return;
     }
 
     // Screen orientation selector (persisted in NVS, reboots cleanly into new orientation).
     lv_obj_t *rot_card = column(content, LV_PCT(100), LV_SIZE_CONTENT, 10);
     style_card(rot_card);
-    text(rot_card, "Schermstand (oriëntatie)", &lv_font_montserrat_20, col_accent);
+    text(rot_card, "Schermstand (oriëntatie)", &ui_font_20, col_accent);
     text(rot_card, "Kies landschap (1280×800) of portret (800×1280). Het paneel herstart kort om de nieuwe stand toe te passen.",
-         &lv_font_montserrat_14, col_muted);
+         &ui_font_14, col_muted);
 
     lv_obj_t *rot_row = lv_obj_create(rot_card);
     clear_box(rot_row);
@@ -1198,7 +1491,7 @@ void placeholder(lv_obj_t *body) {
     // Pairing info card.
     lv_obj_t *info = column(content, LV_PCT(100), LV_SIZE_CONTENT, 8);
     style_card(info);
-    text(info, "Huidige koppeling", &lv_font_montserrat_20, col_accent);
+    text(info, "Huidige koppeling", &ui_font_20, col_accent);
     char line[256];
     std::snprintf(line, sizeof(line), "Scherm: %s", snapshot.display_name[0] ? snapshot.display_name : "-");
     text(info, line);
@@ -1214,7 +1507,7 @@ void placeholder(lv_obj_t *body) {
                   snapshot.storage_encrypted ? "Versleutelde NVS" : "Standaard NVS (ontwikkelbord)");
     text(info, line);
 
-    status_label = text(content, "", &lv_font_montserrat_14, col_warn_text);
+    status_label = text(content, "", &ui_font_14, col_warn_text);
     lv_obj_t *reset_btn = button(
         content,
         reset_confirm ? "Nogmaals tikken om koppeling te wissen" : "Koppeling resetten en wizard herstarten",
@@ -1262,7 +1555,7 @@ void render() {
         lv_obj_set_style_shadow_width(btn, 0, 0);
         lv_obj_add_event_cb(btn, select_page, LV_EVENT_CLICKED,
                             reinterpret_cast<void *>(static_cast<uintptr_t>(page)));
-        lv_obj_t *label = text(btn, icons[i], &lv_font_montserrat_14, is_active ? col_accent : col_text);
+        lv_obj_t *label = text(btn, icons[i], &ui_font_14, is_active ? col_accent : col_text);
         if (current != Page::Ambient) lv_label_set_text_fmt(label, "%s\n%s", icons[i], page_title(page));
         lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_center(label);
@@ -1278,6 +1571,8 @@ void render() {
     else if (current == Page::Home) {
         home(body, portrait);
         render_light_dialog();
+    } else if (current == Page::Energy) {
+        energy_page(body, portrait);
     } else {
         placeholder(body);
     }
@@ -1302,7 +1597,9 @@ void ui_timer(lv_timer_t *) {
         first || old_stage != snapshot.stage ||
         (old_revision != snapshot.revision &&
          (snapshot.stage == PanelStage::ProfileSelect ||
-          (snapshot.stage == PanelStage::Ready && (current == Page::Home || current == Page::More))));
+          (snapshot.stage == PanelStage::Ready &&
+           (current == Page::Ambient || current == Page::Home ||
+            current == Page::Energy || current == Page::More))));
 
     if (needs_render) {
         if (slider_dragging) {

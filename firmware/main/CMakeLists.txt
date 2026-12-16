@@ -2,6 +2,7 @@ idf_component_register(
     SRCS
         "main.cpp"
         "ui.cpp"
+        "ui_fonts.c"
         "navigation.cpp"
         "panel_service.cpp"
         "panel_network.cpp"

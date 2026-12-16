@@ -1,0 +1,246 @@
+import CoreGraphics
+import CoreText
+import Foundation
+
+struct FontSpec {
+    let size: Int
+    let lineHeight: Int
+    let baseLine: Int
+    let capHeight: Int
+    let xHeight: Int
+}
+
+let specs: [FontSpec] = [
+    FontSpec(size: 14, lineHeight: 16, baseLine: 3, capHeight: 10, xHeight: 7),
+    FontSpec(size: 16, lineHeight: 18, baseLine: 3, capHeight: 11, xHeight: 8),
+    FontSpec(size: 20, lineHeight: 22, baseLine: 4, capHeight: 14, xHeight: 11),
+    FontSpec(size: 24, lineHeight: 27, baseLine: 5, capHeight: 17, xHeight: 13),
+    FontSpec(size: 28, lineHeight: 30, baseLine: 5, capHeight: 20, xHeight: 15),
+]
+
+// Latin-1 Supplement (0x00A0..0x00FF) plus punctuation, Euro, and star symbols.
+var codepoints: [UInt32] = Array(0x00A0...0x00FF)
+codepoints.append(contentsOf: [
+    0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2026, 0x20AC,
+    0x2190, 0x2191, 0x2192, 0x2193, 0x2605, 0x2606
+])
+codepoints.sort()
+
+let ttfPath = CommandLine.arguments[1]
+let outHeader = CommandLine.arguments[2]
+let outSource = CommandLine.arguments[3]
+
+guard let dataProvider = CGDataProvider(filename: ttfPath),
+      let cgFont = CGFont(dataProvider) else {
+    fputs("Failed to load font: \(ttfPath)\n", stderr)
+    exit(1)
+}
+
+func makeFallbackFont(size: CGFloat) -> CTFont {
+    return CTFontCreateWithName("Arial Unicode MS" as CFString, size, nil)
+}
+
+func renderGlyph(font: CTFont, fallback: CTFont, cp: UInt32) -> (bitmap: [UInt8], w: Int, h: Int, ofsX: Int, ofsY: Int, advW: Int)? {
+    var ch = UniChar(cp)
+    var glyph: CGGlyph = 0
+    var activeFont = font
+    if !CTFontGetGlyphsForCharacters(font, &ch, &glyph, 1) || glyph == 0 {
+        if !CTFontGetGlyphsForCharacters(fallback, &ch, &glyph, 1) || glyph == 0 {
+            return nil
+        }
+        activeFont = fallback
+    }
+
+    var advance = CGSize.zero
+    CTFontGetAdvancesForGlyphs(activeFont, .horizontal, &glyph, &advance, 1)
+    let advW = max(1, Int(round(advance.width * 16.0)))
+
+    var bbox = CGRect.zero
+    CTFontGetBoundingRectsForGlyphs(activeFont, .horizontal, &glyph, &bbox, 1)
+    if bbox.width <= 0.01 || bbox.height <= 0.01 {
+        return ([], 0, 0, 0, 0, advW)
+    }
+
+    let minX = Int(floor(bbox.minX)) - 1
+    let minY = Int(floor(bbox.minY)) - 1
+    let maxX = Int(ceil(bbox.maxX)) + 1
+    let maxY = Int(ceil(bbox.maxY)) + 1
+    let w = max(1, maxX - minX)
+    let h = max(1, maxY - minY)
+
+    var pixels = [UInt8](repeating: 0, count: w * h)
+    guard let ctx = CGContext(
+        data: &pixels,
+        width: w,
+        height: h,
+        bitsPerComponent: 8,
+        bytesPerRow: w,
+        space: CGColorSpaceCreateDeviceGray(),
+        bitmapInfo: CGImageAlphaInfo.none.rawValue
+    ) else { return nil }
+
+    ctx.setAllowsAntialiasing(true)
+    ctx.setShouldAntialias(true)
+    ctx.setFillColor(gray: 0.0, alpha: 1.0)
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    ctx.setFillColor(gray: 1.0, alpha: 1.0)
+
+    var pos = CGPoint(x: CGFloat(-minX), y: CGFloat(-minY))
+    CTFontDrawGlyphs(activeFont, &glyph, &pos, 1, ctx)
+
+    // Trim empty margins to minimize flash usage.
+    var top = h, bottom = -1, left = w, right = -1
+    for y in 0..<h {
+        for x in 0..<w {
+            if (pixels[y * w + x] >> 4) > 0 {
+                if y < top { top = y }
+                if y > bottom { bottom = y }
+                if x < left { left = x }
+                if x > right { right = x }
+            }
+        }
+    }
+    if bottom < top || right < left {
+        return ([], 0, 0, 0, 0, advW)
+    }
+
+    let tw = right - left + 1
+    let th = bottom - top + 1
+    // CoreGraphics memory row 0 is top of image (y = maxY - 1); row h-1 is bottom (y = minY).
+    let ofsX = minX + left
+    let ofsY = minY + (h - 1 - bottom)
+
+    // Pack 4bpp (MSB nibble first), continuous bitstream across rows (LVGL format).
+    var packed: [UInt8] = []
+    var curByte: UInt8 = 0
+    var highNibble = true
+    for y in top...bottom {
+        for x in left...right {
+            let v = pixels[y * w + x] >> 4
+            if highNibble {
+                curByte = v << 4
+                highNibble = false
+            } else {
+                curByte |= v
+                packed.append(curByte)
+                curByte = 0
+                highNibble = true
+            }
+        }
+    }
+    if !highNibble {
+        packed.append(curByte)
+    }
+    return (packed, tw, th, ofsX, ofsY, advW)
+}
+
+var hdr = """
+#pragma once
+#include "lvgl.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** Latin-1 / Dutch punctuation Montserrat fonts with fallback to built-in LVGL Montserrat (ASCII + symbols). */
+extern const lv_font_t ui_font_14;
+extern const lv_font_t ui_font_16;
+extern const lv_font_t ui_font_20;
+extern const lv_font_t ui_font_24;
+extern const lv_font_t ui_font_28;
+
+#ifdef __cplusplus
+}
+#endif
+"""
+
+var src = """
+/* Auto-generated by scripts/gen_ui_fonts.swift from Montserrat-Medium.ttf */
+#include "ui_fonts.h"
+
+"""
+
+for spec in specs {
+    let ctFont = CTFontCreateWithGraphicsFont(cgFont, CGFloat(spec.size), nil, nil)
+    let fallback = makeFallbackFont(size: CGFloat(spec.size))
+
+    var bitmapBytes: [UInt8] = []
+    var dscLines: [String] = ["    {.bitmap_index = 0, .adv_w = 0, .box_w = 0, .box_h = 0, .ofs_x = 0, .ofs_y = 0}"]
+    var validCps: [UInt32] = []
+
+    for cp in codepoints {
+        guard let g = renderGlyph(font: ctFont, fallback: fallback, cp: cp) else { continue }
+        let idx = bitmapBytes.count
+        bitmapBytes.append(contentsOf: g.bitmap)
+        validCps.append(cp)
+        dscLines.append("    {.bitmap_index = \(idx), .adv_w = \(g.advW), .box_w = \(g.w), .box_h = \(g.h), .ofs_x = \(g.ofsX), .ofs_y = \(g.ofsY)}")
+    }
+
+    let rangeStart = validCps.first!
+    let rangeLength = Int(validCps.last! - rangeStart + 1)
+    let offsets = validCps.map { String($0 - rangeStart) }
+
+    src += "static const uint8_t glyph_bitmap_\(spec.size)[] = {\n"
+    for i in stride(from: 0, to: bitmapBytes.count, by: 16) {
+        let slice = bitmapBytes[i..<min(i + 16, bitmapBytes.count)]
+        src += "    " + slice.map { String(format: "0x%02x", $0) }.joined(separator: ", ") + ",\n"
+    }
+    src += "};\n\n"
+
+    src += "static const lv_font_fmt_txt_glyph_dsc_t glyph_dsc_\(spec.size)[] = {\n"
+    src += dscLines.joined(separator: ",\n") + "\n};\n\n"
+
+    src += "static const uint16_t unicode_list_\(spec.size)[] = {\n"
+    for i in stride(from: 0, to: offsets.count, by: 16) {
+        let slice = offsets[i..<min(i + 16, offsets.count)]
+        src += "    " + slice.joined(separator: ", ") + ",\n"
+    }
+    src += "};\n\n"
+
+    src += """
+static const lv_font_fmt_txt_cmap_t cmaps_\(spec.size)[] = {
+    {
+        .range_start = \(rangeStart), .range_length = \(rangeLength), .glyph_id_start = 1,
+        .unicode_list = unicode_list_\(spec.size), .glyph_id_ofs_list = NULL,
+        .list_length = \(validCps.count), .type = LV_FONT_FMT_TXT_CMAP_SPARSE_TINY
+    }
+};
+
+static const lv_font_fmt_txt_dsc_t font_dsc_\(spec.size) = {
+    .glyph_bitmap = glyph_bitmap_\(spec.size),
+    .glyph_dsc = glyph_dsc_\(spec.size),
+    .cmaps = cmaps_\(spec.size),
+    .kern_dsc = NULL,
+    .kern_scale = 0,
+    .cmap_num = 1,
+    .bpp = 4,
+    .kern_classes = 0,
+    .bitmap_format = 0,
+};
+
+const lv_font_t ui_font_\(spec.size) = {
+    .get_glyph_dsc = lv_font_get_glyph_dsc_fmt_txt,
+    .get_glyph_bitmap = lv_font_get_bitmap_fmt_txt,
+    .line_height = \(spec.lineHeight),
+    .base_line = \(spec.baseLine),
+#if LV_VERSION_CHECK(9, 6, 0) || LVGL_VERSION_MAJOR >= 10
+    .cap_height = \(spec.capHeight),
+    .x_height = \(spec.xHeight),
+#endif
+    .subpx = LV_FONT_SUBPX_NONE,
+    .underline_position = -1,
+    .underline_thickness = 1,
+#if LV_VERSION_CHECK(9, 3, 0)
+    .static_bitmap = 1,
+#endif
+    .dsc = &font_dsc_\(spec.size),
+    .fallback = &lv_font_montserrat_\(spec.size),
+    .user_data = NULL,
+};
+
+"""
+}
+
+try hdr.write(toFile: outHeader, atomically: true, encoding: .utf8)
+try src.write(toFile: outSource, atomically: true, encoding: .utf8)
+print("Generated \(outHeader) and \(outSource) (\(codepoints.count) codepoints x \(specs.count) sizes)")

@@ -274,5 +274,68 @@ bool panel_parse_dashboard(const char *body, PanelSnapshot &out) {
             }
         }
     }
+
+    // Optional Energy section (2-6 circles, layout, stats, flow, and up to 8 devices).
+    out.energy = {};
+    std::strcpy(out.energy.layout, "auto");
+    const cJSON *energy = cJSON_GetObjectItemCaseSensitive(root.get(), "energy");
+    if (cJSON_IsObject(energy)) {
+        const char *layout = value(energy, "layout");
+        if (layout && layout[0]) text(out.energy.layout, layout);
+
+        const cJSON *circles = cJSON_GetObjectItemCaseSensitive(energy, "circles");
+        if (cJSON_IsArray(circles)) {
+            const cJSON *node = nullptr;
+            cJSON_ArrayForEach(node, circles) {
+                if (out.energy.circle_count == 6) break;
+                if (entity(node, out.energy.circles[out.energy.circle_count])) {
+                    ++out.energy.circle_count;
+                }
+            }
+        }
+
+        const cJSON *stats = cJSON_GetObjectItemCaseSensitive(energy, "stats");
+        if (cJSON_IsArray(stats)) {
+            const cJSON *node = nullptr;
+            cJSON_ArrayForEach(node, stats) {
+                if (out.energy.stat_count == 4) break;
+                if (entity(node, out.energy.stats[out.energy.stat_count])) {
+                    ++out.energy.stat_count;
+                }
+            }
+        }
+
+        const cJSON *devices = cJSON_GetObjectItemCaseSensitive(energy, "devices");
+        if (cJSON_IsArray(devices)) {
+            const cJSON *node = nullptr;
+            cJSON_ArrayForEach(node, devices) {
+                if (out.energy.device_count == 8) break;
+                const size_t idx = out.energy.device_count;
+                if (entity(node, out.energy.devices[idx])) {
+                    out.energy.device_favorite[idx] = flag(node, "favorite");
+                    ++out.energy.device_count;
+                }
+            }
+        }
+
+        const cJSON *flow = cJSON_GetObjectItemCaseSensitive(energy, "flow");
+        if (cJSON_IsObject(flow)) {
+            auto read_num = [&](const char *key, bool &has_out, float &val_out) {
+                const cJSON *item = cJSON_GetObjectItemCaseSensitive(flow, key);
+                if (cJSON_IsNumber(item)) {
+                    has_out = true;
+                    val_out = static_cast<float>(item->valuedouble);
+                }
+            };
+            read_num("grid_w", out.energy.flow.has_grid_w, out.energy.flow.grid_w);
+            read_num("solar_w", out.energy.flow.has_solar_w, out.energy.flow.solar_w);
+            read_num("home_w", out.energy.flow.has_home_w, out.energy.flow.home_w);
+            read_num("grid_kwh", out.energy.flow.has_grid_kwh, out.energy.flow.grid_kwh);
+            read_num("solar_kwh", out.energy.flow.has_solar_kwh, out.energy.flow.solar_kwh);
+            read_num("return_kwh", out.energy.flow.has_return_kwh, out.energy.flow.return_kwh);
+            read_num("cost_eur", out.energy.flow.has_cost_eur, out.energy.flow.cost_eur);
+            read_num("gas_m3", out.energy.flow.has_gas_m3, out.energy.flow.gas_m3);
+        }
+    }
     return true;
 }

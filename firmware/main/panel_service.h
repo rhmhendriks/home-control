@@ -52,6 +52,39 @@ struct PanelMediaPlayer {
     int8_t volume; // 0..100, or -1 if unavailable
 };
 
+/** Numeric values for the Energy page flow diagram (null/absent flags kept explicit). */
+struct PanelEnergyFlow {
+    bool has_grid_w;
+    float grid_w;
+    bool has_solar_w;
+    float solar_w;
+    bool has_home_w;
+    float home_w;
+    bool has_grid_kwh;
+    float grid_kwh;
+    bool has_solar_kwh;
+    float solar_kwh;
+    bool has_return_kwh;
+    float return_kwh;
+    bool has_cost_eur;
+    float cost_eur;
+    bool has_gas_m3;
+    float gas_m3;
+};
+
+/** Energy circles (2-6 + layout), daily stats (0-4), flow, and individual meters (0-8). */
+struct PanelEnergy {
+    char layout[16];
+    size_t circle_count;
+    PanelEntity circles[6];
+    size_t stat_count;
+    PanelEntity stats[4];
+    size_t device_count;
+    PanelEntity devices[8];
+    bool device_favorite[8];
+    PanelEnergyFlow flow;
+};
+
 /** A consistent copy of the current non-secret dashboard and wizard state. */
 struct PanelSnapshot {
     uint32_t revision;
@@ -75,6 +108,7 @@ struct PanelSnapshot {
     PanelProfile profiles[16];
     PanelEntity entities[72];
     PanelGroup groups[72];
+    PanelEnergy energy;
 };
 
 /** Start the asynchronous panel worker task before constructing the UI. */

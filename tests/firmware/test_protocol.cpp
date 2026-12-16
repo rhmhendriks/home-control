@@ -48,7 +48,20 @@ int main() {
         "scenes": [{"id":"scene.filmavond","name":"Filmavond","state":"ready","unit":null}],
         "lights": [{"id":"light.plafond","name":"Plafondlamp","state":"on","unit":null,"can_dim":true,"can_ct":true,"can_color":true,"brightness":75,"kelvin":3000,"min_kelvin":2000,"max_kelvin":6500,"rgb":[255,180,110],"color_active":false}],
         "switches": [{"id":"switch.koffie","name":"Koffie","state":"off","unit":null}],
-        "devices": [{"id":"binary_sensor.deur","name":"Voordeur","state":"off","unit":null}]
+        "devices": [{"id":"binary_sensor.deur","name":"Voordeur","state":"off","unit":null}],
+        "energy": {
+            "layout": "grid_3",
+            "circles": [
+                {"id":"sensor.p1","name":"Net","state":"592","unit":"W"},
+                {"id":"sensor.pv","name":"Opwek","state":"82","unit":"W"}
+            ],
+            "stats": [{"id":"sensor.day","name":"Vandaag","state":"8.4","unit":"kWh"}],
+            "devices": [
+                {"id":"sensor.plug1","name":"Warmtepomp","state":"120","unit":"W","favorite":true},
+                {"id":"sensor.plug2","name":"Media","state":"45","unit":"W","favorite":false}
+            ],
+            "flow": {"grid_w":592.0,"solar_w":82.0,"home_w":674.0,"grid_kwh":8.4,"cost_eur":2.14,"gas_m3":3.1}
+        }
     })";
     assert(panel_parse_dashboard(dash_json, snap));
     assert(std::strcmp(snap.display_name, "Woonkamer paneel") == 0);
@@ -68,5 +81,12 @@ int main() {
     assert(snap.entities[2].has_rgb && snap.entities[2].rgb[0] == 255 && snap.entities[2].rgb[1] == 180);
     assert(snap.groups[3] == PanelGroup::Switch);
     assert(snap.groups[4] == PanelGroup::Device);
+    assert(std::strcmp(snap.energy.layout, "grid_3") == 0);
+    assert(snap.energy.circle_count == 2);
+    assert(snap.energy.stat_count == 1);
+    assert(snap.energy.device_count == 2);
+    assert(snap.energy.device_favorite[0] && !snap.energy.device_favorite[1]);
+    assert(snap.energy.flow.has_grid_w && snap.energy.flow.grid_w > 591.0f);
+    assert(snap.energy.flow.has_home_w && snap.energy.flow.home_w > 673.0f);
     return 0;
 }

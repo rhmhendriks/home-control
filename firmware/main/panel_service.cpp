@@ -82,6 +82,9 @@ bool dashboard_matches(const PanelSnapshot &current, const PanelSnapshot &parsed
             return false;
         }
     }
+    if (std::memcmp(&current.energy, &parsed.energy, sizeof(PanelEnergy)) != 0) {
+        return false;
+    }
     return true;
 }
 
@@ -117,6 +120,7 @@ void apply_dashboard(const PanelSnapshot &parsed, bool force_ready) {
         shared_snapshot.entities[i] = parsed.entities[i];
         shared_snapshot.groups[i] = parsed.groups[i];
     }
+    shared_snapshot.energy = parsed.energy;
     if (changed) {
         ++shared_snapshot.revision;
         ESP_LOGI(tag, "event=dashboard_updated display=%s area=%s entities=%zu media=%d",
