@@ -1,0 +1,8 @@
+.DS_Store
+__pycache__/
+.venv/
+firmware/build/
+firmware/managed_components/
+firmware/components/gen_bmgr_codes/
+firmware/sdkconfig
+firmware/sdkconfig.old

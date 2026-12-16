@@ -1,0 +1,112 @@
+#include "panel_storage.h"
+#include "panel_protocol.h"
+
+#include "esp_log.h"
+#include "esp_partition.h"
+#include "mbedtls/platform_util.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#include "sdkconfig.h"
+#if defined(CONFIG_NVS_ENCRYPTION) && CONFIG_NVS_ENCRYPTION
+#include "nvs_sec_provider.h"
+#endif
+#include <cstring>
+
+namespace {
+constexpr char encrypted_partition[] = "panel_nvs";
+constexpr char ns[] = "home_control";
+constexpr char key[] = "credentials_v1";
+const char *tag = "panel_store";
+nvs_handle_t handle;
+bool available;
+bool encrypted;
+
+/** Try opening a pre-provisioned encrypted NVS partition without burning eFuses. */
+bool init_encrypted_partition() {
+#if defined(CONFIG_NVS_ENCRYPTION) && CONFIG_NVS_ENCRYPTION
+    if (!esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS,
+                                  encrypted_partition)) {
+        return false;
+    }
+    const nvs_sec_config_hmac_t config{static_cast<hmac_key_id_t>(CONFIG_HCC_STORAGE_HMAC_KEY)};
+    nvs_sec_scheme_t *scheme = nullptr;
+    if (nvs_sec_provider_register_hmac(&config, &scheme) != ESP_OK) return false;
+    nvs_sec_cfg_t keys{};
+    esp_err_t result = nvs_flash_read_security_cfg_v2(scheme, &keys);
+    if (result == ESP_OK) result = nvs_flash_secure_init_partition(encrypted_partition, &keys);
+    mbedtls_platform_zeroize(&keys, sizeof(keys));
+    nvs_sec_provider_deregister(scheme);
+    if (result != ESP_OK) return false;
+    if (nvs_open_from_partition(encrypted_partition, ns, NVS_READWRITE, &handle) != ESP_OK) {
+        return false;
+    }
+    available = true;
+    encrypted = true;
+    return true;
+#else
+    (void)encrypted_partition;
+    return false;
+#endif
+}
+
+/** Fall back to the standard factory NVS partition when encrypted NVS is not provisioned. */
+bool init_standard_partition() {
+    esp_err_t result = nvs_flash_init();
+    if (result == ESP_ERR_NVS_NO_FREE_PAGES || result == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        if (nvs_flash_erase() != ESP_OK) return false;
+        result = nvs_flash_init();
+    }
+    if (result != ESP_OK) return false;
+    if (nvs_open(ns, NVS_READWRITE, &handle) != ESP_OK) return false;
+    available = true;
+    encrypted = false;
+    return true;
+}
+} // namespace
+
+bool panel_storage_init() {
+    if (available) return true;
+    if (init_encrypted_partition()) {
+        ESP_LOGI(tag, "event=storage_ready mode=encrypted partition=%s", encrypted_partition);
+        return true;
+    }
+    if (init_standard_partition()) {
+        ESP_LOGW(tag, "event=storage_ready mode=standard_nvs encrypted=false");
+        return true;
+    }
+    ESP_LOGE(tag, "event=storage_init_failed");
+    return false;
+}
+
+bool panel_storage_is_encrypted() { return encrypted; }
+
+bool panel_storage_load(PanelCredentials &out) {
+    if (!available) return false;
+    size_t size = sizeof(out);
+    if (nvs_get_blob(handle, key, &out, &size) == ESP_OK && size == sizeof(out) &&
+        std::memchr(out.ssid, 0, sizeof(out.ssid)) && out.ssid[0] &&
+        std::memchr(out.password, 0, sizeof(out.password)) &&
+        std::memchr(out.origin, 0, sizeof(out.origin)) &&
+        std::memchr(out.token, 0, sizeof(out.token)) &&
+        panel_valid_secret(out.token, 22, sizeof(out.token) - 1)) {
+        char origin[sizeof(out.origin)];
+        if (panel_normalize_origin(out.origin, origin, sizeof(origin)) &&
+            std::strcmp(out.origin, origin) == 0) {
+            return true;
+        }
+    }
+    mbedtls_platform_zeroize(&out, sizeof(out));
+    return false;
+}
+
+bool panel_storage_save(const PanelCredentials &credentials) {
+    if (!available) return false;
+    const esp_err_t result = nvs_set_blob(handle, key, &credentials, sizeof(credentials));
+    return result == ESP_OK && nvs_commit(handle) == ESP_OK;
+}
+
+bool panel_storage_clear() {
+    if (!available) return true;
+    const esp_err_t result = nvs_erase_key(handle, key);
+    return result == ESP_ERR_NVS_NOT_FOUND || (result == ESP_OK && nvs_commit(handle) == ESP_OK);
+}

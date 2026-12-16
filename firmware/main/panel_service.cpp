@@ -1,0 +1,596 @@
+#include "panel_service.h"
+#include "panel_network.h"
+#include "panel_protocol.h"
+#include "panel_storage.h"
+
+#include "cJSON.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "mbedtls/platform_util.h"
+#include <cstdio>
+#include <cstring>
+
+namespace {
+const char *tag = "panel_svc";
+constexpr int64_t poll_interval_us = 5000000;
+constexpr size_t response_capacity = 16384;
+
+enum class CommandType : uint8_t {
+    ScanWifi,
+    SubmitWifi,
+    SubmitLogin,
+    ChooseProfile,
+    WizardBack,
+    Action,
+    Refresh,
+    ResetSetup,
+};
+
+struct Command {
+    CommandType type;
+    char arg1[193];
+    char arg2[97];
+    int value;
+};
+
+SemaphoreHandle_t state_mutex;
+QueueHandle_t command_queue;
+PanelSnapshot shared_snapshot{};
+PanelSnapshot scratch_snapshot{};
+PanelCredentials active_creds{};
+char pending_session[97]{};
+char http_buffer[response_capacity]{};
+
+/** Copy a bounded C-string into a fixed-size character array. */
+template <size_t Size>
+void copy_str(char (&dst)[Size], const char *src) {
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    const size_t len = strnlen(src, Size - 1);
+    std::memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+/** Check whether two dashboard payloads render identically (ignoring revision). */
+bool dashboard_equal(const PanelSnapshot &a, const PanelSnapshot &b) {
+    if (a.stale != b.stale || a.wifi_connected != b.wifi_connected ||
+        a.has_media_player != b.has_media_player || a.entity_count != b.entity_count) {
+        return false;
+    }
+    if (std::strcmp(a.display_name, b.display_name) != 0 || std::strcmp(a.area, b.area) != 0) {
+        return false;
+    }
+    if (a.has_media_player &&
+        std::memcmp(&a.media_player, &b.media_player, sizeof(PanelMediaPlayer)) != 0) {
+        return false;
+    }
+    for (size_t i = 0; i < a.entity_count; ++i) {
+        if (a.groups[i] != b.groups[i] ||
+            std::memcmp(&a.entities[i], &b.entities[i], sizeof(PanelEntity)) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/** Update wizard stage and user-facing message atomically. */
+void set_stage(PanelStage stage, const char *message) {
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    shared_snapshot.stage = stage;
+    copy_str(shared_snapshot.message, message);
+    copy_str(shared_snapshot.origin, active_creds.origin);
+    copy_str(shared_snapshot.wifi_ssid, active_creds.ssid);
+    shared_snapshot.wifi_connected = panel_wifi_is_connected();
+    ++shared_snapshot.revision;
+    xSemaphoreGive(state_mutex);
+}
+
+/** Commit a refreshed dashboard snapshot only bumping revision on actual content changes. */
+void apply_dashboard(const PanelSnapshot &parsed, bool force_ready) {
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    PanelSnapshot next = shared_snapshot;
+    next.stage = PanelStage::Ready;
+    next.stale = false;
+    next.wifi_connected = panel_wifi_is_connected();
+    copy_str(next.origin, active_creds.origin);
+    copy_str(next.wifi_ssid, active_creds.ssid);
+    copy_str(next.display_name, parsed.display_name);
+    copy_str(next.area, parsed.area);
+    next.has_media_player = parsed.has_media_player;
+    next.media_player = parsed.media_player;
+    next.entity_count = parsed.entity_count;
+    for (size_t i = 0; i < parsed.entity_count && i < 72; ++i) {
+        next.entities[i] = parsed.entities[i];
+        next.groups[i] = parsed.groups[i];
+    }
+    const bool changed = force_ready || shared_snapshot.stage != PanelStage::Ready ||
+                         !dashboard_equal(shared_snapshot, next);
+    shared_snapshot = next;
+    if (changed) ++shared_snapshot.revision;
+    xSemaphoreGive(state_mutex);
+}
+
+/** Mark the active dashboard stale when Home Assistant or Wi-Fi is temporarily unreachable. */
+void mark_stale(const char *message) {
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    const bool changed = !shared_snapshot.stale ||
+                         shared_snapshot.wifi_connected != panel_wifi_is_connected() ||
+                         std::strcmp(shared_snapshot.message, message) != 0;
+    shared_snapshot.stale = true;
+    shared_snapshot.wifi_connected = panel_wifi_is_connected();
+    copy_str(shared_snapshot.message, message);
+    if (changed) ++shared_snapshot.revision;
+    xSemaphoreGive(state_mutex);
+}
+
+/** Transition back to HA pairing when a device token is rejected (HTTP 401). */
+void handle_revoked_token() {
+    ESP_LOGW(tag, "event=token_revoked");
+    mbedtls_platform_zeroize(active_creds.token, sizeof(active_creds.token));
+    mbedtls_platform_zeroize(pending_session, sizeof(pending_session));
+    panel_storage_clear();
+    set_stage(PanelStage::HaLogin,
+              "Koppeling ingetrokken in Home Assistant. Maak een nieuwe koppelcode aan.");
+}
+
+/** Fetch the latest room dashboard from Home Assistant. */
+bool fetch_dashboard(bool force_ready) {
+    if (!active_creds.origin[0] || !active_creds.token[0]) return false;
+    if (!panel_wifi_reconnect()) {
+        mark_stale("Geen wifi-verbinding. Opnieuw proberen...");
+        return false;
+    }
+    const int status = panel_http_request(active_creds.origin, "/api/home_control_center/dashboard",
+                                          nullptr, active_creds.token, http_buffer, sizeof(http_buffer));
+    if (status == 401) {
+        handle_revoked_token();
+        return false;
+    }
+    if (status != 200) {
+        ESP_LOGW(tag, "event=dashboard_fetch_failed http=%d", status);
+        mark_stale("Home Assistant niet bereikbaar. Gegevens zijn mogelijk verouderd.");
+        return false;
+    }
+    scratch_snapshot = {};
+    if (!panel_parse_dashboard(http_buffer, scratch_snapshot)) {
+        ESP_LOGW(tag, "event=dashboard_parse_failed");
+        mark_stale("Ongeldig antwoord van Home Assistant.");
+        return false;
+    }
+    apply_dashboard(scratch_snapshot, force_ready);
+    return true;
+}
+
+/** Execute a user-initiated room control action and apply the confirmed HA response. */
+void execute_action(const char *entity_id, const char *action, int value) {
+    if (!active_creds.origin[0] || !active_creds.token[0]) return;
+    cJSON *body = cJSON_CreateObject();
+    if (!body) return;
+    cJSON_AddStringToObject(body, "entity_id", entity_id);
+    cJSON_AddStringToObject(body, "action", action);
+    if (value >= 0) cJSON_AddNumberToObject(body, "value", value);
+    char *json = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    if (!json) return;
+
+    const int status = panel_http_request(active_creds.origin, "/api/home_control_center/action",
+                                          json, active_creds.token, http_buffer, sizeof(http_buffer));
+    cJSON_free(json);
+
+    if (status == 401) {
+        handle_revoked_token();
+        return;
+    }
+    if (status != 200) {
+        ESP_LOGW(tag, "event=action_failed entity=%s action=%s http=%d", entity_id, action, status);
+        mark_stale("Actie niet bevestigd door Home Assistant.");
+        return;
+    }
+    scratch_snapshot = {};
+    if (panel_parse_dashboard(http_buffer, scratch_snapshot)) {
+        apply_dashboard(scratch_snapshot, false);
+        ESP_LOGI(tag, "event=action_confirmed entity=%s action=%s", entity_id, action);
+    }
+}
+
+/** Scan nearby 2.4 GHz Wi-Fi networks and publish the list to the wizard UI. */
+void handle_scan_wifi() {
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    shared_snapshot.wifi_scanning = true;
+    copy_str(shared_snapshot.message, "Beschikbare wifi-netwerken zoeken...");
+    ++shared_snapshot.revision;
+    xSemaphoreGive(state_mutex);
+
+    PanelWifiNetwork found_list[16]{};
+    size_t found_count = 0;
+    const esp_err_t err = panel_wifi_scan(found_list, 16, found_count);
+
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    shared_snapshot.wifi_scanning = false;
+    if (err == ESP_OK) {
+        shared_snapshot.wifi_network_count = found_count;
+        for (size_t i = 0; i < found_count; ++i) {
+            shared_snapshot.wifi_networks[i] = found_list[i];
+        }
+        if (found_count > 0) {
+            std::snprintf(shared_snapshot.message, sizeof(shared_snapshot.message),
+                          "%zu wifi-netwerk(en) gevonden. Tik op je netwerk en vul het wachtwoord in.",
+                          found_count);
+        } else {
+            copy_str(shared_snapshot.message,
+                     "Geen 2,4 GHz wifi-netwerken gevonden. Controleer de router of vernieuw.");
+        }
+    } else {
+        std::snprintf(shared_snapshot.message, sizeof(shared_snapshot.message),
+                      "Wifi-scan mislukt (%s). Controleer C6-verbinding of probeer opnieuw.",
+                      esp_err_to_name(err));
+    }
+    ++shared_snapshot.revision;
+    xSemaphoreGive(state_mutex);
+}
+
+/** Handle Wi-Fi connection submission from the first-boot wizard. */
+void handle_submit_wifi(const Command &cmd) {
+    if (!cmd.arg1[0]) {
+        set_stage(PanelStage::WifiSetup, "Kies of vul een wifi-netwerknaam (SSID) in.");
+        return;
+    }
+    copy_str(active_creds.ssid, cmd.arg1);
+    copy_str(active_creds.password, cmd.arg2);
+    set_stage(PanelStage::WifiConnecting, "Verbinden met wifi...");
+
+    uint8_t reason = 0;
+    const esp_err_t result = panel_wifi_connect(active_creds.ssid, active_creds.password, &reason);
+    if (result == ESP_OK) {
+        ESP_LOGI(tag, "event=wifi_connected");
+        set_stage(PanelStage::HaLogin,
+                  "Wifi verbonden. Vul het HA-adres en de eenmalige koppelcode in.");
+    } else {
+        ESP_LOGW(tag, "event=wifi_connect_failed error=%s reason=%u",
+                 esp_err_to_name(result), static_cast<unsigned>(reason));
+        char msg[161];
+        if (reason == 201) {
+            std::snprintf(msg, sizeof(msg),
+                          "Netwerk '%s' niet gevonden (2,4 GHz vereist). Kies uit de lijst.",
+                          active_creds.ssid);
+        } else if (reason == 202 || reason == 15 || reason == 204 || reason == 2) {
+            std::snprintf(msg, sizeof(msg),
+                          "Verbinding geweigerd (code %u). Controleer het wifi-wachtwoord.",
+                          static_cast<unsigned>(reason));
+        } else if (reason != 0) {
+            std::snprintf(msg, sizeof(msg),
+                          "Wifi-verbinding mislukt (fout %s, reden %u).",
+                          esp_err_to_name(result), static_cast<unsigned>(reason));
+        } else {
+            std::snprintf(msg, sizeof(msg),
+                          "Wifi-verbinding mislukt (%s). Controleer netwerk en wachtwoord.",
+                          esp_err_to_name(result));
+        }
+        set_stage(PanelStage::WifiSetup, msg);
+    }
+}
+
+/** Handle Home Assistant URL + pairing code submission. */
+void handle_submit_login(const Command &cmd) {
+    char normalized_origin[sizeof(active_creds.origin)]{};
+    char normalized_code[16]{};
+    if (!panel_normalize_origin(cmd.arg1, normalized_origin, sizeof(normalized_origin))) {
+        set_stage(PanelStage::HaLogin,
+                  "Ongeldig adres. Gebruik bijv. http://192.168.1.10:8123 of https://ha.domein.nl");
+        return;
+    }
+    if (!panel_normalize_pairing_code(cmd.arg2, normalized_code, sizeof(normalized_code))) {
+        set_stage(PanelStage::HaLogin,
+                  "Ongeldige koppelcode. Gebruik de 8-tekens code uit Home Assistant (XXXX-XXXX).");
+        return;
+    }
+
+    copy_str(active_creds.origin, normalized_origin);
+    set_stage(PanelStage::HaConnecting, "Koppelcode controleren bij Home Assistant...");
+
+    if (!panel_wifi_reconnect()) {
+        set_stage(PanelStage::WifiSetup, "Wifi-verbinding verbroken. Verbind opnieuw met wifi.");
+        return;
+    }
+
+    char payload[64];
+    std::snprintf(payload, sizeof(payload), "{\"code\":\"%s\"}", normalized_code);
+    mbedtls_platform_zeroize(normalized_code, sizeof(normalized_code));
+
+    const int status = panel_http_request(active_creds.origin, "/api/home_control_center/pair/session",
+                                          payload, nullptr, http_buffer, sizeof(http_buffer));
+    mbedtls_platform_zeroize(payload, sizeof(payload));
+
+    if (status == 401) {
+        set_stage(PanelStage::HaLogin,
+                  "Koppelcode ongeldig of verlopen. Maak een nieuwe code aan in Home Assistant.");
+        return;
+    }
+    if (status != 200) {
+        ESP_LOGW(tag, "event=pair_session_failed http=%d", status);
+        set_stage(PanelStage::HaLogin,
+                  "Home Assistant niet bereikbaar. Controleer het adres en of de integratie actief is.");
+        return;
+    }
+
+    scratch_snapshot = {};
+    if (!panel_parse_profiles(http_buffer, pending_session, sizeof(pending_session), scratch_snapshot)) {
+        set_stage(PanelStage::HaLogin, "Onverwacht antwoord van Home Assistant.");
+        return;
+    }
+
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    shared_snapshot.stage = PanelStage::ProfileSelect;
+    shared_snapshot.profile_count = scratch_snapshot.profile_count;
+    for (size_t i = 0; i < scratch_snapshot.profile_count && i < 16; ++i) {
+        shared_snapshot.profiles[i] = scratch_snapshot.profiles[i];
+    }
+    copy_str(shared_snapshot.message,
+             scratch_snapshot.profile_count > 0
+                 ? "Kies welk ingesteld scherm uit Home Assistant dit apparaat is."
+                 : "Geen ongekoppelde schermen gevonden. Voeg eerst een scherm toe in HA.");
+    ++shared_snapshot.revision;
+    xSemaphoreGive(state_mutex);
+    ESP_LOGI(tag, "event=pair_profiles_loaded count=%zu", scratch_snapshot.profile_count);
+}
+
+/** Claim the chosen display profile, save credentials, and load Home. */
+void handle_choose_profile(const Command &cmd) {
+    if (!pending_session[0] || !panel_valid_secret(cmd.arg1, 1, 64)) {
+        set_stage(PanelStage::HaLogin, "Koppelsessie verlopen. Voer een nieuwe koppelcode in.");
+        return;
+    }
+    set_stage(PanelStage::Claiming, "Schermprofiel koppelen...");
+
+    cJSON *body = cJSON_CreateObject();
+    if (!body) {
+        set_stage(PanelStage::ProfileSelect, "Geheugenfout bij koppelen.");
+        return;
+    }
+    cJSON_AddStringToObject(body, "session", pending_session);
+    cJSON_AddStringToObject(body, "profile_id", cmd.arg1);
+    char *json = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    if (!json) {
+        set_stage(PanelStage::ProfileSelect, "Geheugenfout bij koppelen.");
+        return;
+    }
+
+    const int status = panel_http_request(active_creds.origin, "/api/home_control_center/pair/claim",
+                                          json, nullptr, http_buffer, sizeof(http_buffer));
+    mbedtls_platform_zeroize(json, std::strlen(json));
+    cJSON_free(json);
+
+    if (status == 401) {
+        mbedtls_platform_zeroize(pending_session, sizeof(pending_session));
+        set_stage(PanelStage::HaLogin, "Koppelsessie verlopen. Maak een nieuwe koppelcode aan in HA.");
+        return;
+    }
+    if (status != 200 || !panel_parse_token(http_buffer, active_creds.token, sizeof(active_creds.token))) {
+        ESP_LOGW(tag, "event=pair_claim_failed http=%d", status);
+        set_stage(PanelStage::ProfileSelect,
+                  "Kon dit scherm niet koppelen. Controleer of het profiel nog beschikbaar is.");
+        return;
+    }
+
+    mbedtls_platform_zeroize(pending_session, sizeof(pending_session));
+    if (!panel_storage_save(active_creds)) {
+        ESP_LOGW(tag, "event=storage_save_failed");
+    } else {
+        ESP_LOGI(tag, "event=credentials_saved encrypted=%d", panel_storage_is_encrypted() ? 1 : 0);
+    }
+
+    if (!fetch_dashboard(true)) {
+        // Still enter Ready so user lands on Home and periodic refresh will recover.
+        set_stage(PanelStage::Ready, "Gekoppeld, gegevens worden opgehaald...");
+    }
+}
+
+/** Forget all credentials and return to step 1 of the setup wizard. */
+void handle_reset_setup() {
+    panel_storage_clear();
+    panel_wifi_disconnect();
+    mbedtls_platform_zeroize(&active_creds, sizeof(active_creds));
+    mbedtls_platform_zeroize(pending_session, sizeof(pending_session));
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    const uint32_t next_rev = shared_snapshot.revision + 1;
+    const bool enc = shared_snapshot.storage_encrypted;
+    shared_snapshot = {};
+    shared_snapshot.revision = next_rev;
+    shared_snapshot.storage_encrypted = enc;
+    shared_snapshot.stage = PanelStage::WifiSetup;
+    copy_str(shared_snapshot.message, "Koppeling gewist. Verbind met wifi om opnieuw te starten.");
+    xSemaphoreGive(state_mutex);
+    ESP_LOGI(tag, "event=setup_reset_complete");
+}
+
+/** Background FreeRTOS worker executing all Wi-Fi, HTTP, and storage I/O off the LVGL thread. */
+void worker_task(void *) {
+    int64_t next_poll_us = 0;
+
+    if (active_creds.ssid[0] && active_creds.origin[0] && active_creds.token[0]) {
+        ESP_LOGI(tag, "event=saved_credentials_connecting origin=%s", active_creds.origin);
+        if (panel_wifi_connect(active_creds.ssid, active_creds.password) == ESP_OK) {
+            fetch_dashboard(true);
+        } else {
+            ESP_LOGW(tag, "event=boot_wifi_failed");
+            mark_stale("Wifi niet bereikbaar. Automatisch opnieuw proberen...");
+        }
+        next_poll_us = esp_timer_get_time() + poll_interval_us;
+    } else {
+        ESP_LOGI(tag, "event=first_boot_wizard");
+        handle_scan_wifi();
+    }
+
+    Command cmd{};
+    for (;;) {
+        const bool received = xQueueReceive(command_queue, &cmd, pdMS_TO_TICKS(500)) == pdTRUE;
+        if (received) {
+            switch (cmd.type) {
+            case CommandType::ScanWifi:
+                handle_scan_wifi();
+                break;
+            case CommandType::SubmitWifi:
+                handle_submit_wifi(cmd);
+                break;
+            case CommandType::SubmitLogin:
+                handle_submit_login(cmd);
+                break;
+            case CommandType::ChooseProfile:
+                handle_choose_profile(cmd);
+                next_poll_us = esp_timer_get_time() + poll_interval_us;
+                break;
+            case CommandType::WizardBack:
+                xSemaphoreTake(state_mutex, portMAX_DELAY);
+                if (shared_snapshot.stage == PanelStage::ProfileSelect) {
+                    shared_snapshot.stage = PanelStage::HaLogin;
+                    copy_str(shared_snapshot.message, "Vul je Home Assistant URL en koppelcode in.");
+                    ++shared_snapshot.revision;
+                } else if (shared_snapshot.stage == PanelStage::HaLogin) {
+                    shared_snapshot.stage = PanelStage::WifiSetup;
+                    copy_str(shared_snapshot.message, "Pas je wifi-instellingen aan.");
+                    ++shared_snapshot.revision;
+                }
+                xSemaphoreGive(state_mutex);
+                break;
+            case CommandType::Action:
+                execute_action(cmd.arg1, cmd.arg2, cmd.value);
+                next_poll_us = esp_timer_get_time() + poll_interval_us;
+                break;
+            case CommandType::Refresh:
+                fetch_dashboard(false);
+                next_poll_us = esp_timer_get_time() + poll_interval_us;
+                break;
+            case CommandType::ResetSetup:
+                handle_reset_setup();
+                handle_scan_wifi();
+                break;
+            }
+            mbedtls_platform_zeroize(&cmd, sizeof(cmd));
+        }
+
+        xSemaphoreTake(state_mutex, portMAX_DELAY);
+        const bool is_ready = (shared_snapshot.stage == PanelStage::Ready);
+        xSemaphoreGive(state_mutex);
+
+        if (is_ready && esp_timer_get_time() >= next_poll_us) {
+            fetch_dashboard(false);
+            next_poll_us = esp_timer_get_time() + poll_interval_us;
+        }
+    }
+}
+
+/** Enqueue a command without blocking the LVGL UI task. */
+bool enqueue(Command &cmd) {
+    if (!command_queue) return false;
+    const bool ok = xQueueSend(command_queue, &cmd, 0) == pdTRUE;
+    mbedtls_platform_zeroize(&cmd, sizeof(cmd));
+    return ok;
+}
+} // namespace
+
+bool panel_service_start() {
+    if (state_mutex) return true;
+    state_mutex = xSemaphoreCreateMutex();
+    command_queue = xQueueCreate(8, sizeof(Command));
+    if (!state_mutex || !command_queue) return false;
+
+    const bool storage_ok = panel_storage_init();
+    shared_snapshot = {};
+    shared_snapshot.storage_encrypted = panel_storage_is_encrypted();
+    shared_snapshot.revision = 1;
+
+    if (storage_ok && panel_storage_load(active_creds)) {
+        shared_snapshot.stage = PanelStage::Ready;
+        shared_snapshot.stale = true;
+        copy_str(shared_snapshot.origin, active_creds.origin);
+        copy_str(shared_snapshot.wifi_ssid, active_creds.ssid);
+        copy_str(shared_snapshot.message, "Verbinden met wifi en Home Assistant...");
+    } else {
+        shared_snapshot.stage = PanelStage::WifiSetup;
+        copy_str(shared_snapshot.message, "Stap 1: verbind dit scherm met je wifi-netwerk.");
+    }
+
+    const BaseType_t created = xTaskCreate(worker_task, "panel_worker", 8192, nullptr, 4, nullptr);
+    if (created != pdPASS) {
+        ESP_LOGE(tag, "event=worker_create_failed");
+        return false;
+    }
+    return true;
+}
+
+void panel_get_snapshot(PanelSnapshot &out) {
+    if (!state_mutex) {
+        out = {};
+        return;
+    }
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    out = shared_snapshot;
+    xSemaphoreGive(state_mutex);
+}
+
+bool panel_scan_wifi() {
+    Command cmd{};
+    cmd.type = CommandType::ScanWifi;
+    return enqueue(cmd);
+}
+
+bool panel_submit_wifi(const char *ssid, const char *password) {
+    if (!ssid || !ssid[0] || !password) return false;
+    Command cmd{};
+    cmd.type = CommandType::SubmitWifi;
+    copy_str(cmd.arg1, ssid);
+    copy_str(cmd.arg2, password);
+    return enqueue(cmd);
+}
+
+bool panel_submit_login(const char *url, const char *code) {
+    if (!url || !url[0] || !code || !code[0]) return false;
+    Command cmd{};
+    cmd.type = CommandType::SubmitLogin;
+    copy_str(cmd.arg1, url);
+    copy_str(cmd.arg2, code);
+    return enqueue(cmd);
+}
+
+bool panel_choose_profile(const char *id) {
+    if (!id || !id[0]) return false;
+    Command cmd{};
+    cmd.type = CommandType::ChooseProfile;
+    copy_str(cmd.arg1, id);
+    return enqueue(cmd);
+}
+
+bool panel_wizard_back() {
+    Command cmd{};
+    cmd.type = CommandType::WizardBack;
+    return enqueue(cmd);
+}
+
+bool panel_trigger_action(const char *entity_id, const char *action, int value) {
+    if (!entity_id || !entity_id[0] || !action || !action[0]) return false;
+    Command cmd{};
+    cmd.type = CommandType::Action;
+    copy_str(cmd.arg1, entity_id);
+    copy_str(cmd.arg2, action);
+    cmd.value = value;
+    return enqueue(cmd);
+}
+
+bool panel_request_refresh() {
+    Command cmd{};
+    cmd.type = CommandType::Refresh;
+    return enqueue(cmd);
+}
+
+bool panel_reset_setup() {
+    Command cmd{};
+    cmd.type = CommandType::ResetSetup;
+    return enqueue(cmd);
+}

@@ -1,0 +1,11 @@
+dependencies:
+  espressif/cjson: '==1.7.19~2'
+  espressif/esp_board_manager: '==0.7.3~1'
+  espressif/esp_hosted: '==2.12.13'
+  espressif/esp_wifi_remote: '==1.6.5'
+  espressif/esp_lcd_touch_gt911: '==1.2.1'
+  espressif/esp_lvgl_adapter: '==0.7.1'
+  guition/guition_boards: '==0.2.4'
+  idf:
+    version: '==6.1.1'
+  lvgl/lvgl: '==9.6.0'

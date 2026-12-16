@@ -1,0 +1,63 @@
+#include "panel_protocol.h"
+#include <cassert>
+#include <cstring>
+
+int main() {
+    // Origin normalization: allow both http:// and https://, strip trailing slash, reject paths/bad ports.
+    char origin[193]{};
+    assert(panel_normalize_origin("http://192.168.1.10:8123/", origin, sizeof(origin)));
+    assert(std::strcmp(origin, "http://192.168.1.10:8123") == 0);
+    assert(panel_normalize_origin("  https://ha.example.com  ", origin, sizeof(origin)));
+    assert(std::strcmp(origin, "https://ha.example.com") == 0);
+    assert(!panel_normalize_origin("ftp://192.168.1.10", origin, sizeof(origin)));
+    assert(!panel_normalize_origin("http://192.168.1.10:8123/api", origin, sizeof(origin)));
+    assert(!panel_normalize_origin("http://192.168.1.10:99999", origin, sizeof(origin)));
+
+    // Pairing code normalization: ignore hyphens/spaces, uppercase, reject ambiguous chars (0/O/1/I/L).
+    char code[16]{};
+    assert(panel_normalize_pairing_code("ab3d-ef7h", code, sizeof(code)));
+    assert(std::strcmp(code, "AB3DEF7H") == 0);
+    assert(panel_normalize_pairing_code("AB3D EF7H", code, sizeof(code)));
+    assert(std::strcmp(code, "AB3DEF7H") == 0);
+    assert(!panel_normalize_pairing_code("AB0D-EF7H", code, sizeof(code)));
+    assert(!panel_normalize_pairing_code("SHORT", code, sizeof(code)));
+
+    // Profile list parsing.
+    PanelSnapshot snap{};
+    char session[97]{};
+    const char *profiles_json =
+        R"({"session":"abcdefghijklmnop123456","profiles":[{"id":"prof_1","name":"Woonkamer paneel","area":"Woonkamer"}]})";
+    assert(panel_parse_profiles(profiles_json, session, sizeof(session), snap));
+    assert(std::strcmp(session, "abcdefghijklmnop123456") == 0);
+    assert(snap.profile_count == 1);
+    assert(std::strcmp(snap.profiles[0].name, "Woonkamer paneel") == 0);
+    assert(std::strcmp(snap.profiles[0].area, "Woonkamer") == 0);
+
+    // Token parsing.
+    char token[97]{};
+    assert(panel_parse_token(R"({"token":"12345678901234567890123456"})", token, sizeof(token)));
+    assert(std::strcmp(token, "12345678901234567890123456") == 0);
+    assert(!panel_parse_token(R"({"token":"short"})", token, sizeof(token)));
+
+    // Dashboard parsing with media player, widgets, lights, switches, devices.
+    const char *dash_json = R"({
+        "name": "Woonkamer paneel",
+        "area": "Woonkamer",
+        "media_player": {"id":"media_player.nest","name":"Nest Mini","state":"playing","unit":null,"title":"NPO Radio 2","artist":"Live","volume":45},
+        "widgets": [{"id":"sensor.temp","name":"Temperatuur","state":"21.4","unit":"C"}],
+        "lights": [{"id":"light.plafond","name":"Plafondlamp","state":"on","unit":null}],
+        "switches": [{"id":"switch.koffie","name":"Koffie","state":"off","unit":null}],
+        "devices": [{"id":"binary_sensor.deur","name":"Voordeur","state":"off","unit":null}]
+    })";
+    assert(panel_parse_dashboard(dash_json, snap));
+    assert(std::strcmp(snap.display_name, "Woonkamer paneel") == 0);
+    assert(snap.has_media_player);
+    assert(std::strcmp(snap.media_player.title, "NPO Radio 2") == 0);
+    assert(snap.media_player.volume == 45);
+    assert(snap.entity_count == 4);
+    assert(snap.groups[0] == PanelGroup::Widget);
+    assert(snap.groups[1] == PanelGroup::Light);
+    assert(snap.groups[2] == PanelGroup::Switch);
+    assert(snap.groups[3] == PanelGroup::Device);
+    return 0;
+}

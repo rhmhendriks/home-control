@@ -1,0 +1,8 @@
+# Bekende beperkingen
+
+- **Fase 1 actief (HA-integratie, eerste-opstartwizard en Home-startscherm):** De Home Assistant custom integration (`homeassistant/custom_components/home_control_center`), de 3-staps wizard (Wifi → HA-koppelcode → scherm kiezen), NVS-opslag en het ruimte-gebonden startscherm (top widgets, standaard mediaspeler, Verlichting, Schakelaars en Apparaten) zijn geïmplementeerd en gebouwd. Het rustscherm is bewust ongewijzigd gebleven.
+- **Nog te bouwen fasen:** Agenda, energiehistorie, cloudfoto's, geavanceerde lichtregeling (dimmen/kleurtemperatuur/RGB), Kamers-overzicht, Radio/Spotify-browser, Alarm, Assist, Ring-camera's en automatische OTA-releases.
+- **Opslagbeveiliging op ontwikkelbord:** Omdat Secure Boot, flashversleuteling en een aparte `panel_nvs`-partitie op dit ontwikkelbord uitstaan, valt de firmware terug op de standaard `nvs`-partitie voor opslag van wifi- en HA-koppeling. Voor productie dient versleutelde NVS (`panel_nvs` met HMAC-sleutel) te worden geactiveerd.
+- **HTTP/HTTPS:** Voor lokaal LAN-gebruik accepteert de firmware zowel `https://` (met volledige CA-certificaatvalidatie + SNTP) als `http://` (bijv. `http://192.168.x.x:8123`). Gebruik bij voorkeur `https://` voor productie.
+- **Hardwarevalidatie:** De geflashte build start volgens de seriële logs schoon op met LCD (`1280×800`), GSL3680-touch, SDIO-driver naar de ESP32-C6, NVS-opslag en de eerste-opstartwizard (`150 KiB` vrije interne RAM, `24,3 MiB` vrije PSRAM). Fysieke end-to-end test van wifi-verbinding via de C6, HA-koppeling en bediening vanaf het scherm volgt bij de installatie in Home Assistant.
+- **Oriëntatie en OTA:** Schermoriëntatie is nog een buildinstelling (`sdkconfig`), en de fabrieksindeling heeft nog geen A/B OTA-slots.

@@ -1,0 +1,863 @@
+#include "ui.h"
+#include "esp_log.h"
+#include "lvgl.h"
+#include "navigation.h"
+#include "panel_service.h"
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+namespace {
+constexpr uint32_t idle_ms = 60000;
+constexpr uint32_t col_bg = 0x101114;
+constexpr uint32_t col_nav = 0x151619;
+constexpr uint32_t col_card = 0x1A1D22;
+constexpr uint32_t col_card_border = 0x262A31;
+constexpr uint32_t col_active_bg = 0x1E2E2B;
+constexpr uint32_t col_accent = 0x98CBBD;
+constexpr uint32_t col_text = 0xF5F5F7;
+constexpr uint32_t col_muted = 0x9EA3AE;
+constexpr uint32_t col_warn_bg = 0x33241E;
+constexpr uint32_t col_warn_text = 0xE8B49A;
+
+Page current = Page::Ambient;
+uint32_t last_touch;
+lv_obj_t *root;
+// Static snapshot avoids putting large buffers on the LVGL task stack.
+PanelSnapshot snapshot{};
+bool snapshot_valid;
+bool wizard_seen;
+bool reset_confirm;
+bool show_password;
+char selected_ssid[33]{};
+lv_obj_t *status_label;
+lv_obj_t *first_field;
+lv_obj_t *secret_field;
+lv_obj_t *wifi_list;
+lv_obj_t *keyboard;
+
+/** Rebuild the active page and its orientation-specific navigation. */
+void render();
+
+/** Record touch activity for the ambient timeout. */
+void activity(lv_event_t *) { last_touch = lv_tick_get(); }
+
+/** Handle navigation from a sidebar/bottom-bar button or the ambient background. */
+void select_page(lv_event_t *event) {
+    last_touch = lv_tick_get();
+    reset_confirm = false;
+    current = static_cast<Page>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
+    ESP_LOGI("ui", "event=navigate page=%s", page_title(current));
+    render();
+}
+
+/** Style a transparent layout container. */
+void clear_box(lv_obj_t *obj) {
+    lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(obj, 0, 0);
+    lv_obj_set_style_pad_all(obj, 0, 0);
+    lv_obj_set_scrollable(obj, false);
+}
+
+/** Style a dark surface card with optional active accent highlight. */
+void style_card(lv_obj_t *obj, bool active = false) {
+    lv_obj_set_style_bg_color(obj, lv_color_hex(active ? col_active_bg : col_card), 0);
+    lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(obj, 1, 0);
+    lv_obj_set_style_border_color(obj, lv_color_hex(active ? col_accent : col_card_border), 0);
+    lv_obj_set_style_radius(obj, 14, 0);
+    lv_obj_set_style_pad_all(obj, 14, 0);
+    lv_obj_set_scrollable(obj, false);
+}
+
+/** Create a foreground label at the requested font size and color. */
+lv_obj_t *text(lv_obj_t *parent, const char *value, const lv_font_t *font = &lv_font_montserrat_16,
+               uint32_t hex = col_text) {
+    lv_obj_t *label = lv_label_create(parent);
+    lv_label_set_text(label, value ? value : "");
+    lv_obj_set_style_text_font(label, font, 0);
+    lv_obj_set_style_text_color(label, lv_color_hex(hex), 0);
+    return label;
+}
+
+/** Create a vertically laid-out container of the given dimensions. */
+lv_obj_t *column(lv_obj_t *parent, int width, int height, int gap = 12) {
+    lv_obj_t *box = lv_obj_create(parent);
+    clear_box(box);
+    lv_obj_set_size(box, width, height);
+    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(box, gap, 0);
+    return box;
+}
+
+/** Create a horizontally laid-out container. */
+lv_obj_t *row(lv_obj_t *parent, int width, int height, int gap = 12) {
+    lv_obj_t *box = lv_obj_create(parent);
+    clear_box(box);
+    lv_obj_set_size(box, width, height);
+    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(box, gap, 0);
+    return box;
+}
+
+/** Create a styled button with centered label. */
+lv_obj_t *button(lv_obj_t *parent, const char *caption, lv_event_cb_t callback,
+                 void *arg = nullptr, bool primary = true) {
+    lv_obj_t *obj = lv_button_create(parent);
+    lv_obj_set_height(obj, 48);
+    lv_obj_set_style_radius(obj, 12, 0);
+    lv_obj_set_style_bg_color(obj, lv_color_hex(primary ? 0x294A44 : 0x22262D), 0);
+    lv_obj_set_style_border_width(obj, 1, 0);
+    lv_obj_set_style_border_color(obj, lv_color_hex(primary ? col_accent : col_card_border), 0);
+    lv_obj_set_style_shadow_width(obj, 0, 0);
+    lv_obj_add_event_cb(obj, callback, LV_EVENT_CLICKED, arg);
+    lv_obj_center(text(obj, caption, &lv_font_montserrat_16, col_text));
+    return obj;
+}
+
+/** Style a wizard text input field. */
+lv_obj_t *input_field(lv_obj_t *parent, const char *placeholder, const char *initial,
+                      bool secret, lv_event_cb_t on_focus) {
+    lv_obj_t *ta = lv_textarea_create(parent);
+    lv_obj_set_width(ta, LV_PCT(100));
+    lv_textarea_set_one_line(ta, true);
+    lv_textarea_set_placeholder_text(ta, placeholder);
+    if (initial && initial[0]) lv_textarea_set_text(ta, initial);
+    lv_textarea_set_password_mode(ta, secret);
+    lv_obj_set_style_bg_color(ta, lv_color_hex(0x181B20), 0);
+    lv_obj_set_style_text_color(ta, lv_color_hex(col_text), 0);
+    lv_obj_set_style_text_font(ta, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_border_color(ta, lv_color_hex(col_card_border), 0);
+    lv_obj_set_style_border_color(ta, lv_color_hex(col_accent), LV_STATE_FOCUSED);
+    lv_obj_set_style_border_width(ta, 1, 0);
+    lv_obj_set_style_radius(ta, 10, 0);
+    lv_obj_add_event_cb(ta, on_focus, LV_EVENT_FOCUSED, nullptr);
+    lv_obj_add_event_cb(ta, on_focus, LV_EVENT_CLICKED, nullptr);
+    return ta;
+}
+
+/** Attach the on-screen keyboard to the tapped text field. */
+void focus_field(lv_event_t *event) {
+    if (keyboard) {
+        lv_keyboard_set_textarea(keyboard, static_cast<lv_obj_t *>(lv_event_get_target(event)));
+    }
+    last_touch = lv_tick_get();
+}
+
+/** Rebuild the clickable list of scanned Wi-Fi access points without clearing inputs. */
+void populate_wifi_list();
+
+/** Select a scanned Wi-Fi network and focus the password input. */
+void select_wifi_network(lv_event_t *event) {
+    const auto index = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    if (index < snapshot.wifi_network_count && index < 16) {
+        std::snprintf(selected_ssid, sizeof(selected_ssid), "%s", snapshot.wifi_networks[index].ssid);
+        if (first_field) lv_textarea_set_text(first_field, selected_ssid);
+        if (secret_field) {
+            lv_obj_add_state(secret_field, LV_STATE_FOCUSED);
+            if (keyboard) lv_keyboard_set_textarea(keyboard, secret_field);
+        }
+        populate_wifi_list();
+    }
+    last_touch = lv_tick_get();
+}
+
+/** Trigger a fresh Wi-Fi scan from the wizard UI. */
+void rescan_wifi(lv_event_t *) {
+    panel_scan_wifi();
+    last_touch = lv_tick_get();
+}
+
+/** Toggle visibility of the Wi-Fi password field on the touchscreen. */
+void toggle_password_visibility(lv_event_t *event) {
+    show_password = !show_password;
+    if (secret_field) lv_textarea_set_password_mode(secret_field, !show_password);
+    lv_obj_t *btn = static_cast<lv_obj_t *>(lv_event_get_target(event));
+    lv_obj_t *lbl = btn ? lv_obj_get_child(btn, 0) : nullptr;
+    if (lbl) lv_label_set_text(lbl, show_password ? "Verberg" : "Toon");
+    last_touch = lv_tick_get();
+}
+
+void populate_wifi_list() {
+    if (!wifi_list) return;
+    lv_obj_clean(wifi_list);
+    if (snapshot.wifi_scanning && snapshot.wifi_network_count == 0) {
+        text(wifi_list, "Netwerken scannen...", &lv_font_montserrat_16, col_muted);
+        return;
+    }
+    if (snapshot.wifi_network_count == 0) {
+        lv_obj_t *empty = text(wifi_list, "Geen netwerken gevonden. Tik op Vernieuwen of vul SSID handmatig in.",
+                               &lv_font_montserrat_14, col_muted);
+        lv_obj_set_width(empty, LV_PCT(100));
+        lv_label_set_long_mode(empty, LV_LABEL_LONG_WRAP);
+        return;
+    }
+    for (size_t i = 0; i < snapshot.wifi_network_count && i < 16; ++i) {
+        const PanelWifiNetwork &net = snapshot.wifi_networks[i];
+        const bool selected = (selected_ssid[0] != '\0' && std::strcmp(selected_ssid, net.ssid) == 0);
+        lv_obj_t *item = lv_button_create(wifi_list);
+        lv_obj_set_width(item, LV_PCT(100));
+        lv_obj_set_height(item, 48);
+        style_card(item, selected);
+        lv_obj_set_style_pad_ver(item, 8, 0);
+        lv_obj_set_style_pad_hor(item, 14, 0);
+        lv_obj_set_style_shadow_width(item, 0, 0);
+        lv_obj_set_flex_flow(item, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(item, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_add_event_cb(item, select_wifi_network, LV_EVENT_CLICKED, reinterpret_cast<void *>(i));
+
+        lv_obj_t *name_lbl = text(item, net.ssid, &lv_font_montserrat_16, selected ? col_accent : col_text);
+        lv_obj_set_flex_grow(name_lbl, 1);
+        lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_DOT);
+
+        char meta[32];
+        const char *strength = net.rssi >= -55 ? "Sterk" : net.rssi >= -70 ? "Goed" : "Zwak";
+        std::snprintf(meta, sizeof(meta), "%s · %s", net.open ? "Open" : "Beveiligd", strength);
+        text(item, meta, &lv_font_montserrat_14, col_muted);
+    }
+}
+
+/** Submit Wi-Fi or Home Assistant pairing credentials to the worker task. */
+void submit_setup(lv_event_t *) {
+    if (!first_field || !secret_field) return;
+    const bool wifi = snapshot.stage == PanelStage::WifiSetup;
+    if (wifi) {
+        std::snprintf(selected_ssid, sizeof(selected_ssid), "%s", lv_textarea_get_text(first_field));
+    }
+    const bool accepted = wifi
+        ? panel_submit_wifi(lv_textarea_get_text(first_field), lv_textarea_get_text(secret_field))
+        : panel_submit_login(lv_textarea_get_text(first_field), lv_textarea_get_text(secret_field));
+    if (wifi) lv_textarea_set_text(secret_field, "");
+    if (!accepted && status_label) {
+        lv_label_set_text(status_label, wifi ? "Kies of vul eerst een wifi-netwerk in."
+                                             : "Vul beide velden in en probeer opnieuw.");
+    }
+    last_touch = lv_tick_get();
+}
+
+/** Navigate one step back in the first-boot wizard. */
+void wizard_back(lv_event_t *) {
+    panel_wizard_back();
+    last_touch = lv_tick_get();
+}
+
+/** Claim the selected display profile from Home Assistant. */
+void choose_profile(lv_event_t *event) {
+    const auto index = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    if (index < snapshot.profile_count && index < 16) {
+        if (!panel_choose_profile(snapshot.profiles[index].id) && status_label) {
+            lv_label_set_text(status_label, "Selectie mislukt. Probeer opnieuw.");
+        }
+    }
+    last_touch = lv_tick_get();
+}
+
+/** Toggle a room light or switch via the Home Assistant API. */
+void toggle_entity(lv_event_t *event) {
+    const auto index = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    if (index < snapshot.entity_count && index < 72) {
+        panel_trigger_action(snapshot.entities[index].id, "toggle");
+    }
+    last_touch = lv_tick_get();
+}
+
+/** Trigger an action on the configured default media player. */
+void media_action(lv_event_t *event) {
+    const char *action = static_cast<const char *>(lv_event_get_user_data(event));
+    if (snapshot.has_media_player && action) {
+        panel_trigger_action(snapshot.media_player.base.id, action);
+    }
+    last_touch = lv_tick_get();
+}
+
+/** Trigger a manual dashboard refresh from Home. */
+void refresh_home(lv_event_t *) {
+    panel_request_refresh();
+    last_touch = lv_tick_get();
+}
+
+/** Require two deliberate taps before erasing local pairing configuration. */
+void reset_setup(lv_event_t *) {
+    if (!reset_confirm) {
+        reset_confirm = true;
+        render();
+        return;
+    }
+    reset_confirm = false;
+    if (!panel_reset_setup()) {
+        if (status_label) lv_label_set_text(status_label, "Reset mislukt. Probeer opnieuw.");
+    } else {
+        wizard_seen = true;
+        ESP_LOGI("ui", "event=setup_reset");
+    }
+    last_touch = lv_tick_get();
+}
+
+/** Format an entity state cleanly in Dutch. */
+void format_state(const PanelEntity &entity, char *out, size_t cap) {
+    if (!entity.state[0]) {
+        std::snprintf(out, cap, "Niet beschikbaar");
+    } else if (std::strcmp(entity.state, "on") == 0) {
+        std::snprintf(out, cap, "Aan");
+    } else if (std::strcmp(entity.state, "off") == 0) {
+        std::snprintf(out, cap, "Uit");
+    } else if (std::strcmp(entity.state, "playing") == 0) {
+        std::snprintf(out, cap, "Speelt af");
+    } else if (std::strcmp(entity.state, "paused") == 0) {
+        std::snprintf(out, cap, "Gepauzeerd");
+    } else if (std::strcmp(entity.state, "idle") == 0 || std::strcmp(entity.state, "standby") == 0) {
+        std::snprintf(out, cap, "Stand-by");
+    } else if (entity.unit[0]) {
+        std::snprintf(out, cap, "%s %s", entity.state, entity.unit);
+    } else {
+        std::snprintf(out, cap, "%s", entity.state);
+    }
+}
+
+/** Render the first-boot setup wizard (Wi-Fi -> HA pairing -> display profile selection). */
+void wizard() {
+    lv_obj_set_flex_flow(root, LV_FLEX_FLOW_COLUMN);
+    lv_obj_t *content = column(root, LV_PCT(100), LV_PCT(100), 10);
+    lv_obj_set_style_pad_all(content, 20, 0);
+
+    const bool wifi = snapshot.stage == PanelStage::WifiSetup;
+    const bool login = snapshot.stage == PanelStage::HaLogin;
+    const bool profiles = snapshot.stage == PanelStage::ProfileSelect;
+    const bool busy = !wifi && !login && !profiles;
+
+    const char *step_label =
+        (wifi || snapshot.stage == PanelStage::WifiConnecting)
+            ? "STAP 1 VAN 3  ·  WIFI"
+            : (login || snapshot.stage == PanelStage::HaConnecting)
+                  ? "STAP 2 VAN 3  ·  HOME ASSISTANT"
+                  : "STAP 3 VAN 3  ·  SCHERM KIEZEN";
+    const char *title =
+        wifi ? "Verbinden met wifi"
+             : login ? "Inloggen bij Home Assistant"
+                     : profiles ? "Kies dit scherm"
+                                : snapshot.stage == PanelStage::WifiConnecting ? "Wifi verbinden..."
+                                : snapshot.stage == PanelStage::HaConnecting ? "Home Assistant verbinden..."
+                                                                             : "Scherm koppelen...";
+
+    text(content, step_label, &lv_font_montserrat_14, col_accent);
+    text(content, title, &lv_font_montserrat_28, col_text);
+
+    status_label = text(content, snapshot.message, &lv_font_montserrat_16, col_muted);
+    lv_obj_set_width(status_label, LV_PCT(100));
+    lv_label_set_long_mode(status_label, LV_LABEL_LONG_WRAP);
+
+    if (busy) {
+        lv_obj_t *center = column(content, LV_PCT(100), 0, 16);
+        lv_obj_set_flex_grow(center, 1);
+        lv_obj_set_flex_align(center, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_t *spinner = lv_spinner_create(center);
+        lv_obj_set_size(spinner, 72, 72);
+        lv_obj_set_style_arc_color(spinner, lv_color_hex(col_accent), LV_PART_INDICATOR);
+        lv_obj_set_style_arc_color(spinner, lv_color_hex(col_card_border), LV_PART_MAIN);
+        return;
+    }
+
+    if (wifi) {
+        if (!selected_ssid[0] && snapshot.wifi_ssid[0]) {
+            std::snprintf(selected_ssid, sizeof(selected_ssid), "%s", snapshot.wifi_ssid);
+        }
+        const bool portrait = lv_display_get_horizontal_resolution(nullptr) <
+                              lv_display_get_vertical_resolution(nullptr);
+        lv_obj_t *top = lv_obj_create(content);
+        clear_box(top);
+        lv_obj_set_width(top, LV_PCT(100));
+        lv_obj_set_height(top, portrait ? 380 : 285);
+        lv_obj_set_flex_flow(top, portrait ? LV_FLEX_FLOW_COLUMN : LV_FLEX_FLOW_ROW);
+        lv_obj_set_style_pad_gap(top, 16, 0);
+
+        // Left pane: scanned available Wi-Fi networks list + Refresh button.
+        lv_obj_t *net_pane = column(top, portrait ? LV_PCT(100) : LV_PCT(50),
+                                    portrait ? 190 : LV_PCT(100), 8);
+        lv_obj_t *net_head = row(net_pane, LV_PCT(100), LV_SIZE_CONTENT, 8);
+        lv_obj_set_flex_align(net_head, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        text(net_head, "Beschikbare netwerken (2,4 GHz)", &lv_font_montserrat_16, col_text);
+        lv_obj_t *scan_btn = button(net_head, LV_SYMBOL_REFRESH " Scan", rescan_wifi, nullptr, false);
+        lv_obj_set_size(scan_btn, 108, 36);
+
+        wifi_list = column(net_pane, LV_PCT(100), 0, 8);
+        lv_obj_set_flex_grow(wifi_list, 1);
+        lv_obj_set_scrollable(wifi_list, true);
+        populate_wifi_list();
+
+        // Right pane: chosen SSID, password (with show/hide toggle), and Connect button.
+        lv_obj_t *form_pane = column(top, portrait ? LV_PCT(100) : LV_PCT(48),
+                                     portrait ? LV_SIZE_CONTENT : LV_PCT(100), 10);
+        text(form_pane, "Gekozen netwerk", &lv_font_montserrat_16, col_text);
+        first_field = input_field(form_pane, "Kies links of typ SSID", selected_ssid, false, focus_field);
+
+        lv_obj_t *pass_row = row(form_pane, LV_PCT(100), LV_SIZE_CONTENT, 8);
+        secret_field = input_field(pass_row, "Wifi-wachtwoord", nullptr, !show_password, focus_field);
+        lv_obj_set_flex_grow(secret_field, 1);
+        lv_obj_t *eye_btn = button(pass_row, show_password ? "Verberg" : "Toon",
+                                   toggle_password_visibility, nullptr, false);
+        lv_obj_set_size(eye_btn, 96, 46);
+
+        lv_obj_t *connect_btn = button(form_pane, "Verbinden met wifi", submit_setup);
+        lv_obj_set_width(connect_btn, LV_PCT(100));
+
+        keyboard = lv_keyboard_create(content);
+        lv_obj_set_width(keyboard, LV_PCT(100));
+        lv_obj_set_flex_grow(keyboard, 1);
+        lv_obj_set_style_bg_color(keyboard, lv_color_hex(0x16181D), 0);
+        lv_keyboard_set_textarea(keyboard, selected_ssid[0] ? secret_field : first_field);
+    } else if (login) {
+        lv_obj_t *hint = text(
+            content,
+            "Ga in HA naar Instellingen > Apparaten & diensten > Home Control Center > Configureren > Koppelcode aanmaken.",
+            &lv_font_montserrat_14, col_muted);
+        lv_obj_set_width(hint, LV_PCT(100));
+        lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
+
+        lv_obj_t *form = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
+        lv_obj_t *left = column(form, 0, LV_SIZE_CONTENT, 8);
+        lv_obj_set_flex_grow(left, 1);
+        first_field = input_field(left, "http://192.168.1.10:8123 of https://...",
+                                  snapshot.origin, false, focus_field);
+        secret_field = input_field(left, "Eenmalige koppelcode (XXXX-XXXX)",
+                                   nullptr, false, focus_field);
+
+        lv_obj_t *actions = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
+        lv_obj_t *back = button(actions, "Terug", wizard_back, nullptr, false);
+        lv_obj_set_width(back, 160);
+        lv_obj_t *next = button(actions, "Koppelen met HA", submit_setup);
+        lv_obj_set_flex_grow(next, 1);
+
+        keyboard = lv_keyboard_create(content);
+        lv_obj_set_width(keyboard, LV_PCT(100));
+        lv_obj_set_flex_grow(keyboard, 1);
+        lv_obj_set_style_bg_color(keyboard, lv_color_hex(0x16181D), 0);
+        lv_keyboard_set_textarea(keyboard, first_field);
+    } else if (profiles) {
+        lv_obj_t *list = column(content, LV_PCT(100), 0, 12);
+        lv_obj_set_flex_grow(list, 1);
+        lv_obj_set_scrollable(list, true);
+
+        for (size_t i = 0; i < snapshot.profile_count && i < 16; ++i) {
+            lv_obj_t *card = lv_button_create(list);
+            lv_obj_set_width(card, LV_PCT(100));
+            lv_obj_set_height(card, LV_SIZE_CONTENT);
+            style_card(card, false);
+            lv_obj_set_style_pad_ver(card, 16, 0);
+            lv_obj_set_style_pad_hor(card, 20, 0);
+            lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+            lv_obj_set_style_pad_row(card, 4, 0);
+            lv_obj_add_event_cb(card, choose_profile, LV_EVENT_CLICKED, reinterpret_cast<void *>(i));
+            text(card, snapshot.profiles[i].name, &lv_font_montserrat_20, col_text);
+            char sub[128];
+            std::snprintf(sub, sizeof(sub), "Kamer: %s",
+                          snapshot.profiles[i].area[0] ? snapshot.profiles[i].area : "Onbekend");
+            text(card, sub, &lv_font_montserrat_14, col_accent);
+        }
+        if (snapshot.profile_count == 0) {
+            lv_obj_t *empty = column(list, LV_PCT(100), LV_SIZE_CONTENT, 6);
+            style_card(empty);
+            text(empty, "Geen ongekoppelde schermen beschikbaar", &lv_font_montserrat_20, col_text);
+            text(empty,
+                 "Voeg eerst een schermprofiel toe in Home Assistant (of trek een bestaande koppeling in) en maak een nieuwe koppelcode aan.",
+                 &lv_font_montserrat_14, col_muted);
+        }
+
+        lv_obj_t *footer = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
+        lv_obj_t *back = button(footer, "Terug naar koppelcode", wizard_back, nullptr, false);
+        lv_obj_set_width(back, 240);
+    }
+}
+
+/** Render a responsive grid of entity tiles for Lights, Switches, or Devices. */
+void entity_section(lv_obj_t *parent, const char *heading, PanelGroup group, bool interactive, bool portrait) {
+    size_t count = 0;
+    for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
+        if (snapshot.groups[i] == group) ++count;
+    }
+    if (count == 0) return;
+
+    text(parent, heading, &lv_font_montserrat_20, col_text);
+
+    lv_obj_t *grid = lv_obj_create(parent);
+    clear_box(grid);
+    lv_obj_set_width(grid, LV_PCT(100));
+    lv_obj_set_height(grid, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_style_pad_row(grid, 10, 0);
+    lv_obj_set_style_pad_column(grid, 10, 0);
+
+    const int tile_pct = portrait ? 48 : 31;
+    for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
+        if (snapshot.groups[i] != group) continue;
+        const PanelEntity &entity = snapshot.entities[i];
+        const bool is_on = std::strcmp(entity.state, "on") == 0;
+
+        lv_obj_t *tile = interactive ? lv_button_create(grid) : lv_obj_create(grid);
+        lv_obj_set_width(tile, LV_PCT(tile_pct));
+        lv_obj_set_height(tile, 86);
+        style_card(tile, interactive && is_on);
+        lv_obj_set_style_shadow_width(tile, 0, 0);
+        lv_obj_set_flex_flow(tile, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(tile, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+        if (interactive) {
+            lv_obj_add_event_cb(tile, toggle_entity, LV_EVENT_CLICKED, reinterpret_cast<void *>(i));
+        }
+
+        lv_obj_t *name_lbl = text(tile, entity.name, &lv_font_montserrat_16, col_text);
+        lv_obj_set_width(name_lbl, LV_PCT(100));
+        lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_DOT);
+
+        char state_buf[128];
+        format_state(entity, state_buf, sizeof(state_buf));
+        lv_obj_t *state_lbl = text(tile, state_buf, &lv_font_montserrat_14,
+                                   (interactive && is_on) ? col_accent : col_muted);
+        lv_obj_set_width(state_lbl, LV_PCT(100));
+        lv_label_set_long_mode(state_lbl, LV_LABEL_LONG_DOT);
+    }
+}
+
+/** Render the room-scoped Home screen (widgets, default media player, lights, switches, devices). */
+void home(lv_obj_t *body, bool portrait) {
+    lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100), 16);
+    lv_obj_set_style_pad_all(content, 24, 0);
+    lv_obj_set_scrollable(content, true);
+
+    // Header: display name, area subtitle, connection badge, refresh button.
+    lv_obj_t *header = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
+    lv_obj_set_flex_align(header, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t *title_col = column(header, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 2);
+    text(title_col, snapshot.display_name[0] ? snapshot.display_name : "Home", &lv_font_montserrat_28, col_text);
+    if (snapshot.area[0]) {
+        text(title_col, snapshot.area, &lv_font_montserrat_16, col_accent);
+    }
+
+    lv_obj_t *header_right = row(header, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 10);
+    lv_obj_set_flex_align(header_right, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_t *badge = lv_obj_create(header_right);
+    lv_obj_set_size(badge, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_color(badge, lv_color_hex(snapshot.stale ? col_warn_bg : col_active_bg), 0);
+    lv_obj_set_style_border_width(badge, 0, 0);
+    lv_obj_set_style_radius(badge, 12, 0);
+    lv_obj_set_style_pad_ver(badge, 6, 0);
+    lv_obj_set_style_pad_hor(badge, 12, 0);
+    text(badge, snapshot.stale ? "Offline" : "Verbonden", &lv_font_montserrat_14,
+         snapshot.stale ? col_warn_text : col_accent);
+
+    lv_obj_t *refresh_btn = button(header_right, LV_SYMBOL_REFRESH, refresh_home, nullptr, false);
+    lv_obj_set_size(refresh_btn, 44, 40);
+
+    if (snapshot.stale) {
+        lv_obj_t *warn = lv_obj_create(content);
+        lv_obj_set_width(warn, LV_PCT(100));
+        lv_obj_set_height(warn, LV_SIZE_CONTENT);
+        lv_obj_set_style_bg_color(warn, lv_color_hex(col_warn_bg), 0);
+        lv_obj_set_style_border_width(warn, 0, 0);
+        lv_obj_set_style_radius(warn, 10, 0);
+        lv_obj_set_style_pad_all(warn, 12, 0);
+        lv_obj_t *wtxt = text(warn,
+                              snapshot.message[0] ? snapshot.message
+                                                  : "Verbinding verbroken - gegevens zijn mogelijk verouderd.",
+                              &lv_font_montserrat_14, col_warn_text);
+        lv_obj_set_width(wtxt, LV_PCT(100));
+        lv_label_set_long_mode(wtxt, LV_LABEL_LONG_WRAP);
+    }
+
+    // Top widgets strip (e.g. temperature, humidity).
+    size_t widget_count = 0;
+    for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
+        if (snapshot.groups[i] == PanelGroup::Widget) ++widget_count;
+    }
+    if (widget_count > 0) {
+        lv_obj_t *widgets = lv_obj_create(content);
+        clear_box(widgets);
+        lv_obj_set_width(widgets, LV_PCT(100));
+        lv_obj_set_height(widgets, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(widgets, LV_FLEX_FLOW_ROW_WRAP);
+        lv_obj_set_style_pad_row(widgets, 10, 0);
+        lv_obj_set_style_pad_column(widgets, 10, 0);
+
+        for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
+            if (snapshot.groups[i] != PanelGroup::Widget) continue;
+            const PanelEntity &w = snapshot.entities[i];
+            lv_obj_t *card = column(widgets, portrait ? LV_PCT(48) : 220, LV_SIZE_CONTENT, 4);
+            style_card(card);
+            char val[128];
+            format_state(w, val, sizeof(val));
+            text(card, val, &lv_font_montserrat_24, col_accent);
+            lv_obj_t *lbl = text(card, w.name, &lv_font_montserrat_14, col_muted);
+            lv_obj_set_width(lbl, LV_PCT(100));
+            lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
+        }
+    }
+
+    // Configured default room media player card.
+    if (snapshot.has_media_player) {
+        const PanelMediaPlayer &mp = snapshot.media_player;
+        const bool playing = std::strcmp(mp.base.state, "playing") == 0;
+        lv_obj_t *card = row(content, LV_PCT(100), LV_SIZE_CONTENT, 14);
+        style_card(card, playing);
+        lv_obj_set_flex_align(card, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+        lv_obj_t *meta = column(card, 0, LV_SIZE_CONTENT, 4);
+        lv_obj_set_flex_grow(meta, 1);
+        text(meta, mp.base.name, &lv_font_montserrat_14, col_accent);
+
+        char headline[128];
+        if (mp.title[0]) {
+            std::snprintf(headline, sizeof(headline), "%s", mp.title);
+        } else {
+            format_state(mp.base, headline, sizeof(headline));
+        }
+        lv_obj_t *hl = text(meta, headline, &lv_font_montserrat_20, col_text);
+        lv_obj_set_width(hl, LV_PCT(100));
+        lv_label_set_long_mode(hl, LV_LABEL_LONG_DOT);
+
+        if (mp.artist[0]) {
+            lv_obj_t *art = text(meta, mp.artist, &lv_font_montserrat_14, col_muted);
+            lv_obj_set_width(art, LV_PCT(100));
+            lv_label_set_long_mode(art, LV_LABEL_LONG_DOT);
+        }
+
+        lv_obj_t *controls = row(card, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 8);
+        lv_obj_set_flex_align(controls, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_t *vol_down = button(controls, LV_SYMBOL_MINUS, media_action,
+                                    const_cast<char *>("volume_down"), false);
+        lv_obj_set_size(vol_down, 46, 44);
+        if (mp.volume >= 0) {
+            char vbuf[16];
+            std::snprintf(vbuf, sizeof(vbuf), "%d%%", static_cast<int>(mp.volume));
+            text(controls, vbuf, &lv_font_montserrat_16, col_text);
+        }
+        lv_obj_t *vol_up = button(controls, LV_SYMBOL_PLUS, media_action,
+                                  const_cast<char *>("volume_up"), false);
+        lv_obj_set_size(vol_up, 46, 44);
+        lv_obj_t *pp = button(controls, playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY, media_action,
+                              const_cast<char *>("media_play_pause"), true);
+        lv_obj_set_size(pp, 54, 44);
+    }
+
+    // Separate room sections: Lights, Switches, and remaining Devices ("Apparaten").
+    entity_section(content, "Verlichting", PanelGroup::Light, true, portrait);
+    entity_section(content, "Schakelaars", PanelGroup::Switch, true, portrait);
+    entity_section(content, "Apparaten", PanelGroup::Device, false, portrait);
+
+    if (snapshot.entity_count == 0 && !snapshot.has_media_player) {
+        lv_obj_t *empty = column(content, LV_PCT(100), LV_SIZE_CONTENT, 6);
+        style_card(empty);
+        text(empty, "Nog geen apparaten in deze ruimte", &lv_font_montserrat_20, col_text);
+        text(empty,
+             "Wijs verlichting, schakelaars of sensoren toe aan deze kamer in Home Assistant om ze hier te tonen.",
+             &lv_font_montserrat_14, col_muted);
+    }
+}
+
+/** Render the ambient view (kept as-is per user request). */
+void ambient(lv_obj_t *body, bool portrait) {
+    lv_obj_set_clickable(body, true);
+    lv_obj_add_event_cb(body, select_page, LV_EVENT_CLICKED,
+                        reinterpret_cast<void *>(static_cast<uintptr_t>(Page::Home)));
+    lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_pad_all(content, 24, 0);
+    // Let taps on decorative content reach the ambient background.
+    lv_obj_set_event_bubble(content, true);
+    lv_obj_t *header = lv_obj_create(content);
+    clear_box(header);
+    lv_obj_set_size(header, LV_PCT(100), 92);
+    lv_obj_set_flex_flow(header, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(header, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_event_bubble(header, true);
+    lv_obj_t *clock = column(header, LV_PCT(33), LV_SIZE_CONTENT);
+    lv_obj_t *agenda = column(header, LV_PCT(34), LV_SIZE_CONTENT);
+    lv_obj_t *weather = column(header, LV_PCT(26), LV_SIZE_CONTENT);
+    lv_obj_t *const sections[] = {clock, agenda, weather};
+    for (lv_obj_t *section : sections) {
+        lv_obj_set_event_bubble(section, true);
+    }
+    text(clock, "--:--", &lv_font_montserrat_24);
+    text(clock, "Datum onbekend", &lv_font_montserrat_14);
+    text(agenda, "Agenda", &lv_font_montserrat_24);
+    text(agenda, "Niet beschikbaar", &lv_font_montserrat_14);
+    text(weather, "-- °C", &lv_font_montserrat_24);
+    text(weather, "Buitenweer onbekend", &lv_font_montserrat_14);
+    text(content, "Binnenklimaat: -- °C  ·  -- %", &lv_font_montserrat_14);
+    lv_obj_t *gauges = lv_obj_create(content);
+    clear_box(gauges);
+    lv_obj_set_width(gauges, LV_PCT(100));
+    lv_obj_set_flex_grow(gauges, 1);
+    lv_obj_set_flex_flow(gauges, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(gauges, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_event_bubble(gauges, true);
+    constexpr const char *values[] = {"-- W", "-- W", "-- W", "-- EUR"};
+    constexpr const char *labels[] = {"Verbruik", "Opwek", "Net", "Kosten vandaag"};
+    constexpr uint32_t accents[] = {0xb4a9d8, 0xe0c38b, 0xc9978a, 0x94c8b7};
+    const unsigned per_row = portrait ? 2 : 4;
+    for (unsigned first = 0; first < 4; first += per_row) {
+        lv_obj_t *r = lv_obj_create(gauges);
+        clear_box(r);
+        lv_obj_set_size(r, LV_PCT(100), 208);
+        lv_obj_set_flex_flow(r, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(r, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER,
+                              LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_event_bubble(r, true);
+        for (unsigned i = first; i < first + per_row; ++i) {
+            lv_obj_t *gauge = lv_obj_create(r);
+            clear_box(gauge);
+            lv_obj_set_size(gauge, 196, 196);
+            lv_obj_set_style_radius(gauge, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_border_width(gauge, 3, 0);
+            lv_obj_set_style_border_color(gauge, lv_color_hex(accents[i]), 0);
+            lv_obj_set_event_bubble(gauge, true);
+            lv_obj_align(text(gauge, values[i], &lv_font_montserrat_24), LV_ALIGN_CENTER, 0, -13);
+            lv_obj_align(text(gauge, labels[i], &lv_font_montserrat_14), LV_ALIGN_CENTER, 0, 15);
+        }
+    }
+    text(content, "Verbruik -- kWh    Opwek -- kWh\nTeruglevering -- kWh    Gas -- m3", &lv_font_montserrat_14);
+    text(content, "Favoriet 1: -- W    Favoriet 2: -- W", &lv_font_montserrat_14);
+    text(content, "Home Assistant offline  ·  geen gegevens beschikbaar", &lv_font_montserrat_14);
+}
+
+/** Render secondary placeholder pages and the More/settings diagnostics page. */
+void placeholder(lv_obj_t *body) {
+    lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100), 14);
+    lv_obj_set_style_pad_all(content, 28, 0);
+    lv_obj_set_scrollable(content, true);
+    text(content, page_title(current), &lv_font_montserrat_28, col_text);
+    if (current != Page::More) {
+        text(content, "Deze pagina volgt in een volgende fase.", &lv_font_montserrat_16, col_muted);
+        return;
+    }
+
+    lv_obj_t *info = column(content, LV_PCT(100), LV_SIZE_CONTENT, 8);
+    style_card(info);
+    text(info, "Huidige koppeling", &lv_font_montserrat_20, col_accent);
+    char line[256];
+    std::snprintf(line, sizeof(line), "Scherm: %s", snapshot.display_name[0] ? snapshot.display_name : "-");
+    text(info, line);
+    std::snprintf(line, sizeof(line), "Kamer: %s", snapshot.area[0] ? snapshot.area : "-");
+    text(info, line);
+    std::snprintf(line, sizeof(line), "Home Assistant: %s", snapshot.origin[0] ? snapshot.origin : "-");
+    text(info, line);
+    std::snprintf(line, sizeof(line), "Wifi: %s (%s)",
+                  snapshot.wifi_ssid[0] ? snapshot.wifi_ssid : "-",
+                  snapshot.wifi_connected ? "verbonden" : "niet verbonden");
+    text(info, line);
+    std::snprintf(line, sizeof(line), "Opslag: %s",
+                  snapshot.storage_encrypted ? "Versleutelde NVS" : "Standaard NVS (ontwikkelbord)");
+    text(info, line);
+
+    status_label = text(content, "", &lv_font_montserrat_14, col_warn_text);
+    lv_obj_t *reset_btn = button(
+        content,
+        reset_confirm ? "Nogmaals tikken om koppeling te wissen" : "Koppeling resetten en wizard herstarten",
+        reset_setup, nullptr, reset_confirm);
+    lv_obj_set_width(reset_btn, LV_PCT(100));
+}
+
+void render() {
+    lv_obj_clean(root);
+    status_label = nullptr;
+    first_field = nullptr;
+    secret_field = nullptr;
+    wifi_list = nullptr;
+    keyboard = nullptr;
+
+    if (snapshot_valid && snapshot.stage != PanelStage::Ready) {
+        wizard();
+        return;
+    }
+
+    const bool portrait = lv_display_get_horizontal_resolution(nullptr) <
+                          lv_display_get_vertical_resolution(nullptr);
+    lv_obj_set_flex_flow(root, portrait ? LV_FLEX_FLOW_COLUMN_REVERSE : LV_FLEX_FLOW_ROW);
+
+    lv_obj_t *nav = lv_obj_create(root);
+    clear_box(nav);
+    lv_obj_set_style_bg_color(nav, lv_color_hex(col_nav), 0);
+    lv_obj_set_style_bg_opa(nav, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(nav, 6, 0);
+    lv_obj_set_size(nav, portrait ? LV_PCT(100) : 118, portrait ? 88 : LV_PCT(100));
+    lv_obj_set_flex_flow(nav, portrait ? LV_FLEX_FLOW_ROW : LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(nav, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    const char *icons[] = {LV_SYMBOL_HOME, LV_SYMBOL_DIRECTORY, LV_SYMBOL_CHARGE, LV_SYMBOL_AUDIO,
+                           LV_SYMBOL_WARNING, LV_SYMBOL_IMAGE, LV_SYMBOL_CALL, LV_SYMBOL_SETTINGS};
+    for (unsigned i = 0; i < 8; ++i) {
+        Page page = static_cast<Page>(i + 1);
+        const bool is_active = (current == page);
+        lv_obj_t *btn = lv_button_create(nav);
+        lv_obj_set_size(btn, portrait ? LV_PCT(12) : 104, portrait ? 76 : LV_PCT(11));
+        lv_obj_set_style_bg_color(btn, lv_color_hex(is_active ? col_active_bg : col_nav), 0);
+        lv_obj_set_style_border_width(btn, is_active ? 1 : 0, 0);
+        lv_obj_set_style_border_color(btn, lv_color_hex(col_accent), 0);
+        lv_obj_set_style_radius(btn, 10, 0);
+        lv_obj_set_style_shadow_width(btn, 0, 0);
+        lv_obj_add_event_cb(btn, select_page, LV_EVENT_CLICKED,
+                            reinterpret_cast<void *>(static_cast<uintptr_t>(page)));
+        lv_obj_t *label = text(btn, icons[i], &lv_font_montserrat_14, is_active ? col_accent : col_text);
+        if (current != Page::Ambient) lv_label_set_text_fmt(label, "%s\n%s", icons[i], page_title(page));
+        lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_center(label);
+    }
+
+    lv_obj_t *body = lv_obj_create(root);
+    clear_box(body);
+    lv_obj_set_flex_grow(body, 1);
+    if (portrait) lv_obj_set_width(body, LV_PCT(100));
+    else lv_obj_set_height(body, LV_PCT(100));
+
+    if (current == Page::Ambient) ambient(body, portrait);
+    else if (current == Page::Home) home(body, portrait);
+    else placeholder(body);
+}
+
+/** Poll snapshot updates from the worker task and handle idle return to Ambient. */
+void ui_timer(lv_timer_t *) {
+    const PanelStage old_stage = snapshot.stage;
+    const uint32_t old_revision = snapshot.revision;
+    panel_get_snapshot(snapshot);
+    const bool first = !snapshot_valid;
+    snapshot_valid = true;
+
+    if (snapshot.stage != PanelStage::Ready) wizard_seen = true;
+    if (!first && old_stage != snapshot.stage && snapshot.stage == PanelStage::Ready && wizard_seen) {
+        current = Page::Home;
+        wizard_seen = false;
+        last_touch = lv_tick_get();
+    }
+
+    if (first || old_stage != snapshot.stage ||
+        (old_revision != snapshot.revision &&
+         (snapshot.stage == PanelStage::ProfileSelect ||
+          (snapshot.stage == PanelStage::Ready && (current == Page::Home || current == Page::More))))) {
+        render();
+    } else if (old_revision != snapshot.revision && snapshot.stage != PanelStage::Ready) {
+        if (status_label) lv_label_set_text(status_label, snapshot.message);
+        if (snapshot.stage == PanelStage::WifiSetup && wifi_list) populate_wifi_list();
+    }
+
+    if (snapshot.stage != PanelStage::Ready) return;
+    if (current != Page::Ambient && idle_expired(lv_tick_get(), last_touch, idle_ms)) {
+        current = Page::Ambient;
+        ESP_LOGI("ui", "event=idle_ambient");
+        render();
+    }
+}
+} // namespace
+
+void ui_init() {
+    root = lv_screen_active();
+    lv_obj_set_style_bg_color(root, lv_color_hex(col_bg), 0);
+    lv_obj_set_style_pad_all(root, 0, 0);
+    lv_obj_set_style_pad_gap(root, 0, 0);
+    lv_obj_set_scrollable(root, false);
+    lv_obj_add_event_cb(root, activity, LV_EVENT_PRESSED, nullptr);
+    last_touch = lv_tick_get();
+    panel_get_snapshot(snapshot);
+    snapshot_valid = true;
+    wizard_seen = snapshot.stage != PanelStage::Ready;
+    render();
+    lv_timer_create(ui_timer, 300, nullptr);
+}
