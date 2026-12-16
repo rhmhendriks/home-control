@@ -49,11 +49,53 @@ char dialog_light_id[129]{};
 bool dialog_color_mode;
 int energy_tab;      // 0 = Stromen, 1 = Apparaten
 bool energy_today;   // false = Nu, true = Vandaag
+bool ha_use_https = true;
+bool ha_verify_tls = false;
+bool ha_ip_keypad = true;
+bool ha_form_synced = false;
+char ha_host_buf[160]{};
+char ha_port_buf[8] = "8123";
+char ha_code_buf[9]{};
 lv_obj_t *status_label;
 lv_obj_t *first_field;
+lv_obj_t *port_field;
 lv_obj_t *secret_field;
+lv_obj_t *code_boxes[8]{};
+lv_obj_t *code_labels[8]{};
 lv_obj_t *wifi_list;
 lv_obj_t *keyboard;
+
+constexpr lv_buttonmatrix_ctrl_t k1 = static_cast<lv_buttonmatrix_ctrl_t>(1);
+constexpr lv_buttonmatrix_ctrl_t k2 = static_cast<lv_buttonmatrix_ctrl_t>(2);
+
+// Custom IP/Port numeric keypad (LV_KEYBOARD_MODE_USER_1)
+const char *const ip_kb_map[] = {
+    "1", "2", "3", LV_SYMBOL_BACKSPACE, "\n",
+    "4", "5", "6", ".", "\n",
+    "7", "8", "9", "0", ""
+};
+const lv_buttonmatrix_ctrl_t ip_kb_ctrl[] = {
+    k1, k1, k1, k1,
+    k1, k1, k1, k1,
+    k1, k1, k1, k1
+};
+
+// Custom Pairing Code keypad containing all 32 valid unambiguous code characters (LV_KEYBOARD_MODE_USER_2)
+const char *const code_kb_map[] = {
+    "2", "3", "4", "5", "6", "7", "8", "9", LV_SYMBOL_BACKSPACE, "\n",
+    "Q", "W", "E", "R", "T", "Y", "U", "P", "\n",
+    "A", "S", "D", "F", "G", "H", "J", "K", "\n",
+    "Z", "X", "C", "V", "B", "N", "M", ""
+};
+const lv_buttonmatrix_ctrl_t code_kb_ctrl[] = {
+    k1, k1, k1, k1, k1, k1, k1, k1, k2,
+    k1, k1, k1, k1, k1, k1, k1, k1,
+    k1, k1, k1, k1, k1, k1, k1, k1,
+    k1, k1, k1, k1, k1, k1, k1
+};
+
+/** Forward declaration for pairing box focus updater. */
+void refresh_code_boxes(bool focused);
 
 /** Rebuild the active page and its orientation-specific navigation. */
 void render();
@@ -183,12 +225,129 @@ lv_obj_t *input_field(lv_obj_t *parent, const char *placeholder, const char *ini
     return ta;
 }
 
-/** Attach the on-screen keyboard to the tapped text field. */
+/** Attach the on-screen keyboard to the tapped text field and select matching keypad mode. */
 void focus_field(lv_event_t *event) {
-    if (keyboard) {
-        lv_keyboard_set_textarea(keyboard, static_cast<lv_obj_t *>(lv_event_get_target(event)));
+    lv_obj_t *target = static_cast<lv_obj_t *>(lv_event_get_target(event));
+    if (keyboard && target) {
+        lv_keyboard_set_textarea(keyboard, target);
+        if (snapshot.stage == PanelStage::HaLogin) {
+            if (target == port_field) {
+                lv_keyboard_set_mode(keyboard, LV_KEYBOARD_MODE_USER_1);
+                refresh_code_boxes(false);
+            } else if (target == first_field) {
+                lv_keyboard_set_mode(keyboard, ha_ip_keypad ? LV_KEYBOARD_MODE_USER_1
+                                                            : LV_KEYBOARD_MODE_TEXT_LOWER);
+                refresh_code_boxes(false);
+            } else if (target == secret_field) {
+                lv_keyboard_set_mode(keyboard, LV_KEYBOARD_MODE_USER_2);
+                refresh_code_boxes(true);
+            }
+        }
     }
     last_touch = lv_tick_get();
+}
+
+/** Update the 8 visual pairing-code boxes from ha_code_buf and highlight the active cursor slot. */
+void refresh_code_boxes(bool focused) {
+    const size_t len = std::strlen(ha_code_buf);
+    for (size_t i = 0; i < 8; ++i) {
+        if (!code_boxes[i] || !code_labels[i]) continue;
+        char ch[2] = {i < len ? ha_code_buf[i] : '\0', '\0'};
+        lv_label_set_text(code_labels[i], ch);
+        const bool active = focused && (i == len || (len == 8 && i == 7));
+        const bool filled = (i < len);
+        lv_obj_set_style_border_color(code_boxes[i],
+                                      lv_color_hex(active ? col_accent : (filled ? 0x456B64 : col_card_border)), 0);
+        lv_obj_set_style_border_width(code_boxes[i], active ? 2 : 1, 0);
+        lv_obj_set_style_bg_color(code_boxes[i], lv_color_hex(filled ? 0x1B2624 : 0x181B20), 0);
+    }
+}
+
+/** Sanitize backing pairing-code textarea into 8 unambiguous uppercase characters. */
+void code_changed_cb(lv_event_t *) {
+    if (!secret_field) return;
+    const char *raw = lv_textarea_get_text(secret_field);
+    char cleaned[9]{};
+    size_t out = 0;
+    constexpr char valid[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    for (const char *p = raw; p && *p && out < 8; ++p) {
+        char c = (*p >= 'a' && *p <= 'z') ? static_cast<char>(*p - ('a' - 'A')) : *p;
+        if (std::strchr(valid, c)) cleaned[out++] = c;
+    }
+    cleaned[out] = '\0';
+    std::strcpy(ha_code_buf, cleaned);
+    if (std::strcmp(raw, cleaned) != 0) {
+        lv_textarea_set_text(secret_field, cleaned);
+    }
+    refresh_code_boxes(true);
+    last_touch = lv_tick_get();
+}
+
+/** Focus the 8-box pairing code input and switch keyboard to the 32-char pairing keypad. */
+void focus_code_boxes(lv_event_t *) {
+    if (keyboard && secret_field) {
+        lv_keyboard_set_textarea(keyboard, secret_field);
+        lv_keyboard_set_mode(keyboard, LV_KEYBOARD_MODE_USER_2);
+    }
+    refresh_code_boxes(true);
+    last_touch = lv_tick_get();
+}
+
+/** Save live host/port inputs before re-rendering Step 2 toggles. */
+void sync_ha_inputs() {
+    if (first_field) std::snprintf(ha_host_buf, sizeof(ha_host_buf), "%s", lv_textarea_get_text(first_field));
+    if (port_field) std::snprintf(ha_port_buf, sizeof(ha_port_buf), "%s", lv_textarea_get_text(port_field));
+}
+
+/** Toggle http:// vs https:// in Step 2. */
+void select_scheme_cb(lv_event_t *event) {
+    sync_ha_inputs();
+    ha_use_https = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)) != 0;
+    if (!ha_use_https) ha_verify_tls = false;
+    render();
+    last_touch = lv_tick_get();
+}
+
+/** Toggle HTTPS certificate verification in Step 2. */
+void toggle_verify_cb(lv_event_t *) {
+    sync_ha_inputs();
+    ha_verify_tls = !ha_verify_tls;
+    render();
+    last_touch = lv_tick_get();
+}
+
+/** Switch Host/IP keyboard between IP/Port keypad (123) and full QWERTY (ABC). */
+void select_kb_mode_cb(lv_event_t *event) {
+    sync_ha_inputs();
+    ha_ip_keypad = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)) != 0;
+    render();
+    last_touch = lv_tick_get();
+}
+
+/** Split an existing origin (e.g. https://192.168.1.10:8123) into scheme, host, and port once. */
+void preload_ha_origin() {
+    if (ha_form_synced || !snapshot.origin[0]) return;
+    ha_form_synced = true;
+    const char *p = snapshot.origin;
+    if (std::strncmp(p, "https://", 8) == 0) {
+        ha_use_https = true;
+        p += 8;
+    } else if (std::strncmp(p, "http://", 7) == 0) {
+        ha_use_https = false;
+        p += 7;
+    }
+    const char *colon = std::strchr(p, ':');
+    if (colon) {
+        const size_t hlen = static_cast<size_t>(colon - p);
+        const size_t copy_len = hlen < sizeof(ha_host_buf) - 1 ? hlen : sizeof(ha_host_buf) - 1;
+        std::memcpy(ha_host_buf, p, copy_len);
+        ha_host_buf[copy_len] = '\0';
+        std::snprintf(ha_port_buf, sizeof(ha_port_buf), "%s", colon + 1);
+    } else {
+        std::snprintf(ha_host_buf, sizeof(ha_host_buf), "%.159s", p);
+        ha_port_buf[0] = '\0';
+    }
+    ha_verify_tls = snapshot.verify_tls;
 }
 
 /** Rebuild the clickable list of scanned Wi-Fi access points without clearing inputs. */
@@ -266,18 +425,38 @@ void populate_wifi_list() {
 
 /** Submit Wi-Fi or Home Assistant pairing credentials to the worker task. */
 void submit_setup(lv_event_t *) {
-    if (!first_field || !secret_field) return;
+    if (!first_field) return;
     const bool wifi = snapshot.stage == PanelStage::WifiSetup;
     if (wifi) {
+        if (!secret_field) return;
         std::snprintf(selected_ssid, sizeof(selected_ssid), "%s", lv_textarea_get_text(first_field));
-    }
-    const bool accepted = wifi
-        ? panel_submit_wifi(lv_textarea_get_text(first_field), lv_textarea_get_text(secret_field))
-        : panel_submit_login(lv_textarea_get_text(first_field), lv_textarea_get_text(secret_field));
-    if (wifi) lv_textarea_set_text(secret_field, "");
-    if (!accepted && status_label) {
-        lv_label_set_text(status_label, wifi ? "Kies of vul eerst een wifi-netwerk in."
-                                             : "Vul beide velden in en probeer opnieuw.");
+        const bool accepted = panel_submit_wifi(lv_textarea_get_text(first_field), lv_textarea_get_text(secret_field));
+        lv_textarea_set_text(secret_field, "");
+        if (!accepted && status_label) {
+            lv_label_set_text(status_label, "Kies of vul eerst een wifi-netwerk in.");
+        }
+    } else {
+        sync_ha_inputs();
+        if (!ha_host_buf[0] || std::strlen(ha_code_buf) != 8) {
+            if (status_label) {
+                lv_label_set_text(status_label,
+                                  !ha_host_buf[0] ? "Vul het IP-adres of domein van Home Assistant in."
+                                                  : "Vul alle 8 tekens van de koppelcode in.");
+            }
+            last_touch = lv_tick_get();
+            return;
+        }
+        char full_url[193];
+        if (ha_port_buf[0]) {
+            std::snprintf(full_url, sizeof(full_url), "%s%s:%s",
+                          ha_use_https ? "https://" : "http://", ha_host_buf, ha_port_buf);
+        } else {
+            std::snprintf(full_url, sizeof(full_url), "%s%s",
+                          ha_use_https ? "https://" : "http://", ha_host_buf);
+        }
+        if (!panel_submit_login(full_url, ha_code_buf, ha_use_https && ha_verify_tls) && status_label) {
+            lv_label_set_text(status_label, "Kon aanvraag niet versturen. Probeer opnieuw.");
+        }
     }
     last_touch = lv_tick_get();
 }
@@ -488,6 +667,8 @@ void reset_setup(lv_event_t *) {
         if (status_label) lv_label_set_text(status_label, "Reset mislukt. Probeer opnieuw.");
     } else {
         wizard_seen = true;
+        ha_code_buf[0] = '\0';
+        ha_form_synced = false;
         ESP_LOGI("ui", "event=setup_reset");
     }
     last_touch = lv_tick_get();
@@ -609,33 +790,102 @@ void wizard() {
         lv_obj_set_style_text_font(keyboard, &ui_font_20, LV_PART_ITEMS);
         lv_keyboard_set_textarea(keyboard, selected_ssid[0] ? secret_field : first_field);
     } else if (login) {
+        preload_ha_origin();
         const bool portrait = lv_display_get_horizontal_resolution(nullptr) <
                               lv_display_get_vertical_resolution(nullptr);
-        lv_obj_t *hint = text(
-            content,
-            "Ga in HA naar Instellingen > Apparaten & diensten > Home Control Center > Configureren > Koppelcode aanmaken.",
-            &ui_font_14, col_muted);
-        lv_obj_set_width(hint, LV_PCT(100));
-        lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
 
-        lv_obj_t *form = column(content, LV_PCT(100), 0, 12);
+        lv_obj_t *form = column(content, LV_PCT(100), 0, portrait ? 12 : 8);
         lv_obj_set_flex_grow(form, 1);
-        first_field = input_field(form, "https://192.168.1.10:8123 of http://...",
-                                  snapshot.origin, false, focus_field);
-        secret_field = input_field(form, "Eenmalige koppelcode (XXXX-XXXX)",
-                                   nullptr, false, focus_field);
+        lv_obj_set_scrollable(form, true);
 
+        // Row 1: Protocol (http / https) + SSL Verify + Keyboard mode (123 IP / ABC)
+        lv_obj_t *opts = lv_obj_create(form);
+        clear_box(opts);
+        lv_obj_set_width(opts, LV_PCT(100));
+        lv_obj_set_height(opts, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(opts, LV_FLEX_FLOW_ROW_WRAP);
+        lv_obj_set_style_pad_row(opts, 8, 0);
+        lv_obj_set_style_pad_column(opts, 8, 0);
+
+        lv_obj_t *b_http = button(opts, "http://", select_scheme_cb, reinterpret_cast<void *>(0), !ha_use_https);
+        lv_obj_t *b_https = button(opts, "https://", select_scheme_cb, reinterpret_cast<void *>(1), ha_use_https);
+        lv_obj_set_size(b_http, 102, 42);
+        lv_obj_set_size(b_https, 110, 42);
+
+        if (ha_use_https) {
+            lv_obj_t *b_ver = button(opts, ha_verify_tls ? "SSL verify: Aan" : "SSL verify: Uit",
+                                     toggle_verify_cb, nullptr, ha_verify_tls);
+            lv_obj_set_size(b_ver, 168, 42);
+        }
+
+        lv_obj_t *b_ip = button(opts, "123 / IP", select_kb_mode_cb, reinterpret_cast<void *>(1), ha_ip_keypad);
+        lv_obj_t *b_abc = button(opts, "ABC", select_kb_mode_cb, reinterpret_cast<void *>(0), !ha_ip_keypad);
+        lv_obj_set_size(b_ip, 114, 42);
+        lv_obj_set_size(b_abc, 90, 42);
+
+        // Row 2: Host / IP + ':' + Port
+        lv_obj_t *url_row = row(form, LV_PCT(100), LV_SIZE_CONTENT, 8);
+        lv_obj_set_flex_align(url_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        first_field = input_field(url_row,
+                                  ha_ip_keypad ? "IP-adres (bijv. 192.168.1.10)" : "Domein (bijv. ha.thuis.nl)",
+                                  ha_host_buf, false, focus_field);
+        lv_obj_set_flex_grow(first_field, 1);
+        text(url_row, ":", &ui_font_24, col_muted);
+        port_field = input_field(url_row, "8123", ha_port_buf, false, focus_field);
+        lv_obj_set_width(port_field, 112);
+
+        // Row 3: 8-box pairing code ([ ][ ][ ][ ] - [ ][ ][ ][ ])
+        text(form, "Eenmalige koppelcode (uit HA → Home Control Center → Configureren)", &ui_font_14, col_muted);
+
+        // Hidden floating backing textarea receiving keyboard input for the 8 visual boxes
+        secret_field = lv_textarea_create(form);
+        lv_obj_set_floating(secret_field, true);
+        lv_obj_set_pos(secret_field, -100, -100);
+        lv_obj_set_size(secret_field, 1, 1);
+        lv_textarea_set_max_length(secret_field, 8);
+        lv_textarea_set_one_line(secret_field, true);
+        lv_textarea_set_text(secret_field, ha_code_buf);
+        lv_obj_add_event_cb(secret_field, code_changed_cb, LV_EVENT_VALUE_CHANGED, nullptr);
+
+        lv_obj_t *code_row = row(form, LV_PCT(100), LV_SIZE_CONTENT, portrait ? 8 : 10);
+        lv_obj_set_flex_align(code_row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        const int box_w = portrait ? 68 : 74;
+        const int box_h = portrait ? 68 : 62;
+        for (size_t i = 0; i < 8; ++i) {
+            if (i == 4) {
+                text(code_row, "—", &ui_font_28, col_accent);
+            }
+            lv_obj_t *box = lv_button_create(code_row);
+            lv_obj_set_size(box, box_w, box_h);
+            lv_obj_set_style_radius(box, 12, 0);
+            lv_obj_set_style_bg_color(box, lv_color_hex(0x181B20), 0);
+            lv_obj_set_style_border_width(box, 1, 0);
+            lv_obj_set_style_border_color(box, lv_color_hex(col_card_border), 0);
+            lv_obj_set_style_shadow_width(box, 0, 0);
+            lv_obj_add_event_cb(box, focus_code_boxes, LV_EVENT_CLICKED, nullptr);
+            lv_obj_t *lbl = text(box, "", &ui_font_28, col_text);
+            lv_obj_center(lbl);
+            code_boxes[i] = box;
+            code_labels[i] = lbl;
+        }
+        refresh_code_boxes(false);
+
+        // Row 4: Terug + Koppelen met HA
         lv_obj_t *actions = row(form, LV_PCT(100), LV_SIZE_CONTENT, 12);
         lv_obj_t *back = button(actions, "Terug", wizard_back, nullptr, false);
-        lv_obj_set_width(back, 160);
+        lv_obj_set_width(back, 150);
         lv_obj_t *next = button(actions, "Koppelen met HA", submit_setup);
         lv_obj_set_flex_grow(next, 1);
 
+        // On-screen keyboard with custom IP/Port keypad (USER_1), Pairing Code keypad (USER_2), and ABC
         keyboard = lv_keyboard_create(content);
         lv_obj_set_size(keyboard, LV_PCT(100), portrait ? 380 : 270);
         lv_obj_set_style_bg_color(keyboard, lv_color_hex(0x16181D), 0);
         lv_obj_set_style_text_font(keyboard, &ui_font_20, LV_PART_ITEMS);
+        lv_keyboard_set_map(keyboard, LV_KEYBOARD_MODE_USER_1, const_cast<const char **>(ip_kb_map), ip_kb_ctrl);
+        lv_keyboard_set_map(keyboard, LV_KEYBOARD_MODE_USER_2, const_cast<const char **>(code_kb_map), code_kb_ctrl);
         lv_keyboard_set_textarea(keyboard, first_field);
+        lv_keyboard_set_mode(keyboard, ha_ip_keypad ? LV_KEYBOARD_MODE_USER_1 : LV_KEYBOARD_MODE_TEXT_LOWER);
     } else if (profiles) {
         lv_obj_t *list = column(content, LV_PCT(100), 0, 12);
         lv_obj_set_flex_grow(list, 1);
@@ -847,7 +1097,7 @@ void render_light_dialog() {
     const bool can_color = (e.light_caps & LIGHT_CAP_COLOR) != 0;
 
     lv_obj_t *overlay = lv_obj_create(root);
-    lv_obj_add_flag(overlay, LV_OBJ_FLAG_FLOATING);
+    lv_obj_set_floating(overlay, true);
     lv_obj_set_size(overlay, LV_PCT(100), LV_PCT(100));
     lv_obj_set_pos(overlay, 0, 0);
     lv_obj_set_style_bg_color(overlay, lv_color_hex(0x000000), 0);
@@ -1523,7 +1773,12 @@ void render() {
     lv_obj_clean(root);
     status_label = nullptr;
     first_field = nullptr;
+    port_field = nullptr;
     secret_field = nullptr;
+    for (size_t i = 0; i < 8; ++i) {
+        code_boxes[i] = nullptr;
+        code_labels[i] = nullptr;
+    }
     wifi_list = nullptr;
     keyboard = nullptr;
 

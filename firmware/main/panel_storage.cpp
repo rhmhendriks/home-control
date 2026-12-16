@@ -15,7 +15,8 @@
 namespace {
 constexpr char encrypted_partition[] = "panel_nvs";
 constexpr char ns[] = "home_control";
-constexpr char key[] = "credentials_v1";
+constexpr char key_v2[] = "credentials_v2";
+constexpr char key_v1[] = "credentials_v1";
 const char *tag = "panel_store";
 nvs_handle_t handle;
 bool available;
@@ -82,8 +83,31 @@ bool panel_storage_is_encrypted() { return encrypted; }
 
 bool panel_storage_load(PanelCredentials &out) {
     if (!available) return false;
+    out = {};
+    struct LegacyCredentialsV1 {
+        char ssid[33];
+        char password[65];
+        char origin[193];
+        char token[97];
+    };
+    bool loaded = false;
     size_t size = sizeof(out);
-    if (nvs_get_blob(handle, key, &out, &size) == ESP_OK && size == sizeof(out) &&
+    if (nvs_get_blob(handle, key_v2, &out, &size) == ESP_OK && size == sizeof(out)) {
+        loaded = true;
+    } else {
+        LegacyCredentialsV1 legacy{};
+        size = sizeof(legacy);
+        if (nvs_get_blob(handle, key_v1, &legacy, &size) == ESP_OK && size == sizeof(legacy)) {
+            std::memcpy(out.ssid, legacy.ssid, sizeof(out.ssid));
+            std::memcpy(out.password, legacy.password, sizeof(out.password));
+            std::memcpy(out.origin, legacy.origin, sizeof(out.origin));
+            std::memcpy(out.token, legacy.token, sizeof(out.token));
+            out.verify_tls = false;
+            loaded = true;
+        }
+        mbedtls_platform_zeroize(&legacy, sizeof(legacy));
+    }
+    if (loaded &&
         std::memchr(out.ssid, 0, sizeof(out.ssid)) && out.ssid[0] &&
         std::memchr(out.password, 0, sizeof(out.password)) &&
         std::memchr(out.origin, 0, sizeof(out.origin)) &&
@@ -101,14 +125,17 @@ bool panel_storage_load(PanelCredentials &out) {
 
 bool panel_storage_save(const PanelCredentials &credentials) {
     if (!available) return false;
-    const esp_err_t result = nvs_set_blob(handle, key, &credentials, sizeof(credentials));
+    const esp_err_t result = nvs_set_blob(handle, key_v2, &credentials, sizeof(credentials));
     return result == ESP_OK && nvs_commit(handle) == ESP_OK;
 }
 
 bool panel_storage_clear() {
     if (!available) return true;
-    const esp_err_t result = nvs_erase_key(handle, key);
-    return result == ESP_ERR_NVS_NOT_FOUND || (result == ESP_OK && nvs_commit(handle) == ESP_OK);
+    const esp_err_t r1 = nvs_erase_key(handle, key_v1);
+    const esp_err_t r2 = nvs_erase_key(handle, key_v2);
+    const bool ok1 = (r1 == ESP_OK || r1 == ESP_ERR_NVS_NOT_FOUND);
+    const bool ok2 = (r2 == ESP_OK || r2 == ESP_ERR_NVS_NOT_FOUND);
+    return ok1 && ok2 && nvs_commit(handle) == ESP_OK;
 }
 
 int panel_storage_load_rotation() {

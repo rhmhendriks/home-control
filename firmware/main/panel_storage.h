@@ -6,6 +6,7 @@ struct PanelCredentials {
     char password[65];
     char origin[193];
     char token[97];
+    bool verify_tls;
 };
 
 /** Initialize persistent storage, preferring encrypted panel_nvs and falling back to standard nvs. */

@@ -1,9 +1,11 @@
 #include "panel_network.h"
 
+#include "esp_crt_bundle.h"
 #include "esp_event.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_netif_sntp.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -12,6 +14,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <vector>
 
 namespace {
@@ -23,6 +26,7 @@ EventGroupHandle_t station_events;
 esp_netif_t *station;
 bool wifi_initialized;
 bool wifi_started;
+bool time_started;
 volatile uint8_t last_reason;
 
 /** Track station lifecycle, DHCP leases, and disconnect reason codes. */
@@ -95,6 +99,19 @@ esp_err_t ensure_wifi_started() {
         xEventGroupWaitBits(station_events, sta_started, pdFALSE, pdTRUE, pdMS_TO_TICKS(3000));
     }
     return ESP_OK;
+}
+
+/** Synchronize wall-clock time via SNTP when TLS certificate verification is enabled. */
+bool network_time() {
+    if (!time_started) {
+        esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+        if (esp_netif_sntp_init(&config) != ESP_OK) return false;
+        time_started = true;
+    }
+    constexpr time_t earliest_valid = 1735689600; // 2025-01-01 UTC
+    return std::time(nullptr) >= earliest_valid ||
+           (esp_netif_sntp_sync_wait(pdMS_TO_TICKS(7000)) == ESP_OK &&
+            std::time(nullptr) >= earliest_valid);
 }
 } // namespace
 
@@ -257,6 +274,7 @@ void panel_wifi_disconnect() {
 
 int panel_http_request(const char *origin, const char *route, const char *payload,
                        const char *token, char *response, size_t capacity,
+                       bool verify_tls,
                        char *err_detail, size_t err_capacity) {
     auto set_err = [&](const char *msg) {
         if (err_detail && err_capacity > 0) {
@@ -270,17 +288,28 @@ int panel_http_request(const char *origin, const char *route, const char *payloa
         return 0;
     }
 
+    const bool is_https = (std::strncmp(origin, "https://", 8) == 0);
+    if (is_https && verify_tls && !network_time()) {
+        ESP_LOGW(tag, "event=time_sync_failed");
+        set_err("SNTP tijdsynchronisatie mislukt voor HTTPS verify");
+        return 0;
+    }
+
     char url[256];
     if (std::snprintf(url, sizeof(url), "%s%s", origin, route) >= static_cast<int>(sizeof(url))) {
         set_err("URL te lang");
         return 0;
     }
 
-    // Local LAN HTTPS without CA/CN verification or external SNTP, so HA works fully offline.
     esp_http_client_config_t config{};
     config.url = url;
     config.method = payload ? HTTP_METHOD_POST : HTTP_METHOD_GET;
-    config.skip_cert_common_name_check = true;
+    if (is_https && verify_tls) {
+        config.crt_bundle_attach = esp_crt_bundle_attach;
+        config.skip_cert_common_name_check = false;
+    } else {
+        config.skip_cert_common_name_check = true;
+    }
     config.buffer_size = 4096;
     config.buffer_size_tx = 2048;
     config.disable_auto_redirect = true;

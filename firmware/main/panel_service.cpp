@@ -100,6 +100,7 @@ void set_stage(PanelStage stage, const char *message) {
     copy_str(shared_snapshot.origin, active_creds.origin);
     copy_str(shared_snapshot.wifi_ssid, active_creds.ssid);
     shared_snapshot.wifi_connected = panel_wifi_is_connected();
+    shared_snapshot.verify_tls = active_creds.verify_tls;
     ++shared_snapshot.revision;
     xSemaphoreGive(state_mutex);
 }
@@ -165,7 +166,8 @@ bool fetch_dashboard(bool force_ready) {
         return false;
     }
     const int status = panel_http_request(active_creds.origin, "/api/home_control_center/dashboard",
-                                          nullptr, active_creds.token, http_buffer, response_capacity);
+                                          nullptr, active_creds.token, http_buffer, response_capacity,
+                                          active_creds.verify_tls);
     if (status == 401) {
         handle_revoked_token();
         return false;
@@ -207,7 +209,8 @@ void execute_action(const char *entity_id, const char *action, int value, const 
     if (!json) return;
 
     const int status = panel_http_request(active_creds.origin, "/api/home_control_center/action",
-                                          json, active_creds.token, http_buffer, response_capacity);
+                                          json, active_creds.token, http_buffer, response_capacity,
+                                          active_creds.verify_tls);
     cJSON_free(json);
 
     if (status == 401) {
@@ -319,6 +322,7 @@ void handle_submit_login(const Command &cmd) {
     }
 
     copy_str(active_creds.origin, normalized_origin);
+    active_creds.verify_tls = (cmd.value != 0);
     set_stage(PanelStage::HaConnecting, "Koppelcode controleren bij Home Assistant...");
 
     if (!panel_wifi_reconnect()) {
@@ -333,6 +337,7 @@ void handle_submit_login(const Command &cmd) {
     char err_detail[112]{};
     const int status = panel_http_request(active_creds.origin, "/api/home_control_center/pair/session",
                                           payload, nullptr, http_buffer, response_capacity,
+                                          active_creds.verify_tls,
                                           err_detail, sizeof(err_detail));
     mbedtls_platform_zeroize(payload, sizeof(payload));
 
@@ -394,7 +399,8 @@ void handle_choose_profile(const Command &cmd) {
     }
 
     const int status = panel_http_request(active_creds.origin, "/api/home_control_center/pair/claim",
-                                          json, nullptr, http_buffer, response_capacity);
+                                          json, nullptr, http_buffer, response_capacity,
+                                          active_creds.verify_tls);
     mbedtls_platform_zeroize(json, std::strlen(json));
     cJSON_free(json);
 
@@ -563,6 +569,7 @@ bool panel_service_start() {
     if (storage_ok && panel_storage_load(active_creds)) {
         shared_snapshot.stage = PanelStage::Ready;
         shared_snapshot.stale = true;
+        shared_snapshot.verify_tls = active_creds.verify_tls;
         copy_str(shared_snapshot.origin, active_creds.origin);
         copy_str(shared_snapshot.wifi_ssid, active_creds.ssid);
         copy_str(shared_snapshot.message, "Verbinden met wifi en Home Assistant...");
@@ -604,12 +611,13 @@ bool panel_submit_wifi(const char *ssid, const char *password) {
     return enqueue(cmd);
 }
 
-bool panel_submit_login(const char *url, const char *code) {
+bool panel_submit_login(const char *url, const char *code, bool verify_tls) {
     if (!url || !url[0] || !code || !code[0]) return false;
     Command cmd{};
     cmd.type = CommandType::SubmitLogin;
     copy_str(cmd.arg1, url);
     copy_str(cmd.arg2, code);
+    cmd.value = verify_tls ? 1 : 0;
     return enqueue(cmd);
 }
 

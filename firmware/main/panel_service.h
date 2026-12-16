@@ -97,6 +97,7 @@ struct PanelSnapshot {
     size_t wifi_network_count;
     PanelWifiNetwork wifi_networks[16];
     bool storage_encrypted;
+    bool verify_tls;
     int rotation_degrees;
     char display_name[97];
     char area[97];
@@ -119,8 +120,8 @@ void panel_get_snapshot(PanelSnapshot &out);
 bool panel_scan_wifi();
 /** Queue Wi-Fi credentials without blocking the LVGL task. */
 bool panel_submit_wifi(const char *ssid, const char *password);
-/** Queue Home Assistant URL and one-time pairing code. */
-bool panel_submit_login(const char *url, const char *code);
+/** Queue Home Assistant URL, one-time pairing code, and optional TLS certificate verification. */
+bool panel_submit_login(const char *url, const char *code, bool verify_tls = false);
 /** Claim a display profile returned during the active pairing session. */
 bool panel_choose_profile(const char *id);
 /** Navigate back one step in the first-boot wizard. */
