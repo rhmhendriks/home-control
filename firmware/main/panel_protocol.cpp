@@ -60,6 +60,11 @@ const char *value(const cJSON *object, const char *key) {
     return cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(object, key));
 }
 
+/** Read a boolean field, returning false when missing or non-boolean. */
+bool flag(const cJSON *object, const char *key) {
+    return cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(object, key));
+}
+
 /** Copy a UTF-8 display string without cutting through a multibyte sequence. */
 template <size_t Size>
 void text(char (&out)[Size], const char *in) {
@@ -73,16 +78,51 @@ void text(char (&out)[Size], const char *in) {
     out[length] = '\0';
 }
 
-/** Decode one entity, preserving unavailable state as an empty string. */
+/** Decode one entity, including optional light capabilities and state attributes. */
 bool entity(const cJSON *node, PanelEntity &out) {
     if (!cJSON_IsObject(node)) return false;
     const char *id = value(node, "id");
     if (!id || !*id || std::strlen(id) >= sizeof(out.id)) return false;
+    out = {};
+    out.brightness = -1;
     text(out.id, id);
     text(out.name, value(node, "name"));
     if (!out.name[0]) text(out.name, id);
     text(out.state, value(node, "state"));
     text(out.unit, value(node, "unit"));
+
+    if (flag(node, "can_dim")) out.light_caps |= LIGHT_CAP_DIM;
+    if (flag(node, "can_ct")) out.light_caps |= LIGHT_CAP_CT;
+    if (flag(node, "can_color")) out.light_caps |= LIGHT_CAP_COLOR;
+    out.color_active = flag(node, "color_active");
+
+    const cJSON *bri = cJSON_GetObjectItemCaseSensitive(node, "brightness");
+    if (cJSON_IsNumber(bri) && bri->valueint >= 0 && bri->valueint <= 100) {
+        out.brightness = static_cast<int8_t>(bri->valueint);
+    }
+    const cJSON *k = cJSON_GetObjectItemCaseSensitive(node, "kelvin");
+    if (cJSON_IsNumber(k) && k->valueint > 0 && k->valueint <= 20000) {
+        out.kelvin = static_cast<uint16_t>(k->valueint);
+    }
+    const cJSON *min_k = cJSON_GetObjectItemCaseSensitive(node, "min_kelvin");
+    const cJSON *max_k = cJSON_GetObjectItemCaseSensitive(node, "max_kelvin");
+    if (cJSON_IsNumber(min_k) && cJSON_IsNumber(max_k) &&
+        min_k->valueint >= 1000 && max_k->valueint > min_k->valueint && max_k->valueint <= 20000) {
+        out.min_kelvin = static_cast<uint16_t>(min_k->valueint);
+        out.max_kelvin = static_cast<uint16_t>(max_k->valueint);
+    }
+    const cJSON *rgb = cJSON_GetObjectItemCaseSensitive(node, "rgb");
+    if (cJSON_IsArray(rgb) && cJSON_GetArraySize(rgb) == 3) {
+        const cJSON *r = cJSON_GetArrayItem(rgb, 0);
+        const cJSON *g = cJSON_GetArrayItem(rgb, 1);
+        const cJSON *b = cJSON_GetArrayItem(rgb, 2);
+        if (cJSON_IsNumber(r) && cJSON_IsNumber(g) && cJSON_IsNumber(b)) {
+            out.rgb[0] = static_cast<uint8_t>(r->valueint & 0xFF);
+            out.rgb[1] = static_cast<uint8_t>(g->valueint & 0xFF);
+            out.rgb[2] = static_cast<uint8_t>(b->valueint & 0xFF);
+            out.has_rgb = true;
+        }
+    }
     return true;
 }
 } // namespace
@@ -212,15 +252,20 @@ bool panel_parse_dashboard(const char *body, PanelSnapshot &out) {
     constexpr struct {
         const char *key;
         PanelGroup group;
+        bool required;
     } groups[] = {
-        {"widgets", PanelGroup::Widget},
-        {"lights", PanelGroup::Light},
-        {"switches", PanelGroup::Switch},
-        {"devices", PanelGroup::Device},
+        {"widgets", PanelGroup::Widget, true},
+        {"scenes", PanelGroup::Scene, false},
+        {"lights", PanelGroup::Light, true},
+        {"switches", PanelGroup::Switch, true},
+        {"devices", PanelGroup::Device, true},
     };
     for (const auto &group : groups) {
         const cJSON *list = cJSON_GetObjectItemCaseSensitive(root.get(), group.key);
-        if (!cJSON_IsArray(list)) return false;
+        if (!cJSON_IsArray(list)) {
+            if (group.required) return false;
+            continue;
+        }
         const cJSON *node = nullptr;
         cJSON_ArrayForEach(node, list) {
             if (out.entity_count == sizeof(out.entities) / sizeof(*out.entities)) break;

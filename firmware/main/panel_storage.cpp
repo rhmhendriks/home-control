@@ -110,3 +110,20 @@ bool panel_storage_clear() {
     const esp_err_t result = nvs_erase_key(handle, key);
     return result == ESP_ERR_NVS_NOT_FOUND || (result == ESP_OK && nvs_commit(handle) == ESP_OK);
 }
+
+int panel_storage_load_rotation() {
+    int32_t degrees = CONFIG_DEMO_LCD_ROTATION_DEGREES;
+    if (available && nvs_get_i32(handle, "rotation_deg", &degrees) == ESP_OK) {
+        if (degrees == 0 || degrees == 90 || degrees == 180 || degrees == 270) {
+            return static_cast<int>(degrees);
+        }
+    }
+    return CONFIG_DEMO_LCD_ROTATION_DEGREES;
+}
+
+bool panel_storage_save_rotation(int degrees) {
+    if (!available) return false;
+    if (degrees != 0 && degrees != 90 && degrees != 180 && degrees != 270) return false;
+    return nvs_set_i32(handle, "rotation_deg", static_cast<int32_t>(degrees)) == ESP_OK &&
+           nvs_commit(handle) == ESP_OK;
+}

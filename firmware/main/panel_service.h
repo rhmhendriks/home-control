@@ -7,7 +7,12 @@
 enum class PanelStage { WifiSetup, WifiConnecting, HaLogin, HaConnecting, ProfileSelect, Claiming, Ready };
 
 /** Dashboard groups, in their presentation order. */
-enum class PanelGroup { Widget, Light, Switch, Device };
+enum class PanelGroup { Widget, Scene, Light, Switch, Device };
+
+/** Capability bitmask for Home Assistant light entities. */
+constexpr uint8_t LIGHT_CAP_DIM = 1u << 0;
+constexpr uint8_t LIGHT_CAP_CT = 1u << 1;
+constexpr uint8_t LIGHT_CAP_COLOR = 1u << 2;
 
 /** A scanned Wi-Fi access point offered in Step 1 of the wizard. */
 struct PanelWifiNetwork {
@@ -23,12 +28,20 @@ struct PanelProfile {
     char area[97];
 };
 
-/** Bounded entity data rendered on the Home screen. */
+/** Bounded entity data rendered on the Home screen, including optional light capabilities. */
 struct PanelEntity {
     char id[129];
     char name[97];
     char state[97];
     char unit[25];
+    uint8_t light_caps;
+    int8_t brightness;    // 1..100, or -1 if unknown
+    uint16_t kelvin;      // current color_temp_kelvin, or 0
+    uint16_t min_kelvin;  // per-entity min_color_temp_kelvin
+    uint16_t max_kelvin;  // per-entity max_color_temp_kelvin
+    uint8_t rgb[3];
+    bool has_rgb;
+    bool color_active;
 };
 
 /** Extended media metadata for the configured default room media player. */
@@ -51,6 +64,7 @@ struct PanelSnapshot {
     size_t wifi_network_count;
     PanelWifiNetwork wifi_networks[16];
     bool storage_encrypted;
+    int rotation_degrees;
     char display_name[97];
     char area[97];
     bool stale;
@@ -77,8 +91,12 @@ bool panel_submit_login(const char *url, const char *code);
 bool panel_choose_profile(const char *id);
 /** Navigate back one step in the first-boot wizard. */
 bool panel_wizard_back();
-/** Queue a scoped room control action (e.g. toggle light/switch, media play/pause/volume). */
+/** Queue a scoped room control action (toggle, set_brightness, set_kelvin, volume_set, etc.). */
 bool panel_trigger_action(const char *entity_id, const char *action, int value = -1);
+/** Queue an RGB color update for a color-capable light in the display's area. */
+bool panel_trigger_rgb(const char *entity_id, uint8_t r, uint8_t g, uint8_t b);
+/** Persist a new display rotation angle (0, 90, 180, 270) and reboot to apply it. */
+bool panel_set_rotation(int degrees);
 /** Request an immediate dashboard refresh from Home Assistant. */
 bool panel_request_refresh();
 /** Forget saved configuration and restart the first-boot wizard. */

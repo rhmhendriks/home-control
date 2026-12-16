@@ -39,13 +39,14 @@ int main() {
     assert(std::strcmp(token, "12345678901234567890123456") == 0);
     assert(!panel_parse_token(R"({"token":"short"})", token, sizeof(token)));
 
-    // Dashboard parsing with media player, widgets, lights, switches, devices.
+    // Dashboard parsing with media player, widgets, scenes, capability-aware lights, switches, devices.
     const char *dash_json = R"({
         "name": "Woonkamer paneel",
         "area": "Woonkamer",
         "media_player": {"id":"media_player.nest","name":"Nest Mini","state":"playing","unit":null,"title":"NPO Radio 2","artist":"Live","volume":45},
         "widgets": [{"id":"sensor.temp","name":"Temperatuur","state":"21.4","unit":"C"}],
-        "lights": [{"id":"light.plafond","name":"Plafondlamp","state":"on","unit":null}],
+        "scenes": [{"id":"scene.filmavond","name":"Filmavond","state":"ready","unit":null}],
+        "lights": [{"id":"light.plafond","name":"Plafondlamp","state":"on","unit":null,"can_dim":true,"can_ct":true,"can_color":true,"brightness":75,"kelvin":3000,"min_kelvin":2000,"max_kelvin":6500,"rgb":[255,180,110],"color_active":false}],
         "switches": [{"id":"switch.koffie","name":"Koffie","state":"off","unit":null}],
         "devices": [{"id":"binary_sensor.deur","name":"Voordeur","state":"off","unit":null}]
     })";
@@ -54,10 +55,18 @@ int main() {
     assert(snap.has_media_player);
     assert(std::strcmp(snap.media_player.title, "NPO Radio 2") == 0);
     assert(snap.media_player.volume == 45);
-    assert(snap.entity_count == 4);
+    assert(snap.entity_count == 5);
     assert(snap.groups[0] == PanelGroup::Widget);
-    assert(snap.groups[1] == PanelGroup::Light);
-    assert(snap.groups[2] == PanelGroup::Switch);
-    assert(snap.groups[3] == PanelGroup::Device);
+    assert(snap.groups[1] == PanelGroup::Scene);
+    assert(snap.groups[2] == PanelGroup::Light);
+    assert((snap.entities[2].light_caps & (LIGHT_CAP_DIM | LIGHT_CAP_CT | LIGHT_CAP_COLOR)) ==
+           (LIGHT_CAP_DIM | LIGHT_CAP_CT | LIGHT_CAP_COLOR));
+    assert(snap.entities[2].brightness == 75);
+    assert(snap.entities[2].kelvin == 3000);
+    assert(snap.entities[2].min_kelvin == 2000);
+    assert(snap.entities[2].max_kelvin == 6500);
+    assert(snap.entities[2].has_rgb && snap.entities[2].rgb[0] == 255 && snap.entities[2].rgb[1] == 180);
+    assert(snap.groups[3] == PanelGroup::Switch);
+    assert(snap.groups[4] == PanelGroup::Device);
     return 0;
 }

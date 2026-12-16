@@ -17,4 +17,5 @@ bool panel_wifi_is_connected();
 void panel_wifi_disconnect();
 /** Send an HTTP or HTTPS JSON request, returning the HTTP status code or 0 on transport error. */
 int panel_http_request(const char *origin, const char *route, const char *payload,
-                       const char *token, char *response, size_t capacity);
+                       const char *token, char *response, size_t capacity,
+                       char *err_detail = nullptr, size_t err_capacity = 0);

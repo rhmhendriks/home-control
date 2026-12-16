@@ -5,6 +5,7 @@
 
 #include "cJSON.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -26,6 +27,8 @@ enum class CommandType : uint8_t {
     ChooseProfile,
     WizardBack,
     Action,
+    ActionRgb,
+    SetRotation,
     Refresh,
     ResetSetup,
 };
@@ -35,6 +38,7 @@ struct Command {
     char arg1[193];
     char arg2[97];
     int value;
+    uint8_t rgb[3];
 };
 
 SemaphoreHandle_t state_mutex;
@@ -57,22 +61,24 @@ void copy_str(char (&dst)[Size], const char *src) {
     dst[len] = '\0';
 }
 
-/** Check whether two dashboard payloads render identically (ignoring revision). */
-bool dashboard_equal(const PanelSnapshot &a, const PanelSnapshot &b) {
-    if (a.stale != b.stale || a.wifi_connected != b.wifi_connected ||
-        a.has_media_player != b.has_media_player || a.entity_count != b.entity_count) {
+/** Check whether a parsed dashboard matches the currently published snapshot. */
+bool dashboard_matches(const PanelSnapshot &current, const PanelSnapshot &parsed, bool wifi_up) {
+    if (current.stale || current.wifi_connected != wifi_up ||
+        current.has_media_player != parsed.has_media_player ||
+        current.entity_count != parsed.entity_count) {
         return false;
     }
-    if (std::strcmp(a.display_name, b.display_name) != 0 || std::strcmp(a.area, b.area) != 0) {
+    if (std::strcmp(current.display_name, parsed.display_name) != 0 ||
+        std::strcmp(current.area, parsed.area) != 0) {
         return false;
     }
-    if (a.has_media_player &&
-        std::memcmp(&a.media_player, &b.media_player, sizeof(PanelMediaPlayer)) != 0) {
+    if (current.has_media_player &&
+        std::memcmp(&current.media_player, &parsed.media_player, sizeof(PanelMediaPlayer)) != 0) {
         return false;
     }
-    for (size_t i = 0; i < a.entity_count; ++i) {
-        if (a.groups[i] != b.groups[i] ||
-            std::memcmp(&a.entities[i], &b.entities[i], sizeof(PanelEntity)) != 0) {
+    for (size_t i = 0; i < current.entity_count; ++i) {
+        if (current.groups[i] != parsed.groups[i] ||
+            std::memcmp(&current.entities[i], &parsed.entities[i], sizeof(PanelEntity)) != 0) {
             return false;
         }
     }
@@ -91,28 +97,32 @@ void set_stage(PanelStage stage, const char *message) {
     xSemaphoreGive(state_mutex);
 }
 
-/** Commit a refreshed dashboard snapshot only bumping revision on actual content changes. */
+/** Commit a refreshed dashboard snapshot in-place (never allocating PanelSnapshot on the stack). */
 void apply_dashboard(const PanelSnapshot &parsed, bool force_ready) {
+    const bool wifi_up = panel_wifi_is_connected();
     xSemaphoreTake(state_mutex, portMAX_DELAY);
-    PanelSnapshot next = shared_snapshot;
-    next.stage = PanelStage::Ready;
-    next.stale = false;
-    next.wifi_connected = panel_wifi_is_connected();
-    copy_str(next.origin, active_creds.origin);
-    copy_str(next.wifi_ssid, active_creds.ssid);
-    copy_str(next.display_name, parsed.display_name);
-    copy_str(next.area, parsed.area);
-    next.has_media_player = parsed.has_media_player;
-    next.media_player = parsed.media_player;
-    next.entity_count = parsed.entity_count;
-    for (size_t i = 0; i < parsed.entity_count && i < 72; ++i) {
-        next.entities[i] = parsed.entities[i];
-        next.groups[i] = parsed.groups[i];
-    }
     const bool changed = force_ready || shared_snapshot.stage != PanelStage::Ready ||
-                         !dashboard_equal(shared_snapshot, next);
-    shared_snapshot = next;
-    if (changed) ++shared_snapshot.revision;
+                         !dashboard_matches(shared_snapshot, parsed, wifi_up);
+    shared_snapshot.stage = PanelStage::Ready;
+    shared_snapshot.stale = false;
+    shared_snapshot.wifi_connected = wifi_up;
+    copy_str(shared_snapshot.origin, active_creds.origin);
+    copy_str(shared_snapshot.wifi_ssid, active_creds.ssid);
+    copy_str(shared_snapshot.display_name, parsed.display_name);
+    copy_str(shared_snapshot.area, parsed.area);
+    shared_snapshot.has_media_player = parsed.has_media_player;
+    shared_snapshot.media_player = parsed.media_player;
+    shared_snapshot.entity_count = parsed.entity_count;
+    for (size_t i = 0; i < parsed.entity_count && i < 72; ++i) {
+        shared_snapshot.entities[i] = parsed.entities[i];
+        shared_snapshot.groups[i] = parsed.groups[i];
+    }
+    if (changed) {
+        ++shared_snapshot.revision;
+        ESP_LOGI(tag, "event=dashboard_updated display=%s area=%s entities=%zu media=%d",
+                 shared_snapshot.display_name, shared_snapshot.area,
+                 shared_snapshot.entity_count, shared_snapshot.has_media_player ? 1 : 0);
+    }
     xSemaphoreGive(state_mutex);
 }
 
@@ -168,13 +178,22 @@ bool fetch_dashboard(bool force_ready) {
 }
 
 /** Execute a user-initiated room control action and apply the confirmed HA response. */
-void execute_action(const char *entity_id, const char *action, int value) {
+void execute_action(const char *entity_id, const char *action, int value, const uint8_t *rgb = nullptr) {
     if (!active_creds.origin[0] || !active_creds.token[0]) return;
     cJSON *body = cJSON_CreateObject();
     if (!body) return;
     cJSON_AddStringToObject(body, "entity_id", entity_id);
     cJSON_AddStringToObject(body, "action", action);
     if (value >= 0) cJSON_AddNumberToObject(body, "value", value);
+    if (rgb) {
+        cJSON *arr = cJSON_CreateArray();
+        if (arr) {
+            cJSON_AddItemToArray(arr, cJSON_CreateNumber(rgb[0]));
+            cJSON_AddItemToArray(arr, cJSON_CreateNumber(rgb[1]));
+            cJSON_AddItemToArray(arr, cJSON_CreateNumber(rgb[2]));
+            cJSON_AddItemToObject(body, "rgb", arr);
+        }
+    }
     char *json = cJSON_PrintUnformatted(body);
     cJSON_Delete(body);
     if (!json) return;
@@ -303,8 +322,10 @@ void handle_submit_login(const Command &cmd) {
     std::snprintf(payload, sizeof(payload), "{\"code\":\"%s\"}", normalized_code);
     mbedtls_platform_zeroize(normalized_code, sizeof(normalized_code));
 
+    char err_detail[112]{};
     const int status = panel_http_request(active_creds.origin, "/api/home_control_center/pair/session",
-                                          payload, nullptr, http_buffer, sizeof(http_buffer));
+                                          payload, nullptr, http_buffer, sizeof(http_buffer),
+                                          err_detail, sizeof(err_detail));
     mbedtls_platform_zeroize(payload, sizeof(payload));
 
     if (status == 401) {
@@ -313,9 +334,11 @@ void handle_submit_login(const Command &cmd) {
         return;
     }
     if (status != 200) {
-        ESP_LOGW(tag, "event=pair_session_failed http=%d", status);
-        set_stage(PanelStage::HaLogin,
-                  "Home Assistant niet bereikbaar. Controleer het adres en of de integratie actief is.");
+        ESP_LOGW(tag, "event=pair_session_failed http=%d detail=%s", status, err_detail);
+        char msg[161];
+        std::snprintf(msg, sizeof(msg), "HA niet bereikbaar: %s",
+                      err_detail[0] ? err_detail : "controleer adres en netwerk");
+        set_stage(PanelStage::HaLogin, msg);
         return;
     }
 
@@ -463,6 +486,17 @@ void worker_task(void *) {
                 execute_action(cmd.arg1, cmd.arg2, cmd.value);
                 next_poll_us = esp_timer_get_time() + poll_interval_us;
                 break;
+            case CommandType::ActionRgb:
+                execute_action(cmd.arg1, "set_rgb", -1, cmd.rgb);
+                next_poll_us = esp_timer_get_time() + poll_interval_us;
+                break;
+            case CommandType::SetRotation:
+                if (panel_storage_save_rotation(cmd.value)) {
+                    ESP_LOGI(tag, "event=rotation_saved degrees=%d rebooting=1", cmd.value);
+                    vTaskDelay(pdMS_TO_TICKS(150));
+                    esp_restart();
+                }
+                break;
             case CommandType::Refresh:
                 fetch_dashboard(false);
                 next_poll_us = esp_timer_get_time() + poll_interval_us;
@@ -504,6 +538,7 @@ bool panel_service_start() {
     const bool storage_ok = panel_storage_init();
     shared_snapshot = {};
     shared_snapshot.storage_encrypted = panel_storage_is_encrypted();
+    shared_snapshot.rotation_degrees = panel_storage_load_rotation();
     shared_snapshot.revision = 1;
 
     if (storage_ok && panel_storage_load(active_creds)) {
@@ -517,7 +552,7 @@ bool panel_service_start() {
         copy_str(shared_snapshot.message, "Stap 1: verbind dit scherm met je wifi-netwerk.");
     }
 
-    const BaseType_t created = xTaskCreate(worker_task, "panel_worker", 8192, nullptr, 4, nullptr);
+    const BaseType_t created = xTaskCreate(worker_task, "panel_worker", 12288, nullptr, 4, nullptr);
     if (created != pdPASS) {
         ESP_LOGE(tag, "event=worker_create_failed");
         return false;
@@ -580,6 +615,25 @@ bool panel_trigger_action(const char *entity_id, const char *action, int value) 
     copy_str(cmd.arg1, entity_id);
     copy_str(cmd.arg2, action);
     cmd.value = value;
+    return enqueue(cmd);
+}
+
+bool panel_trigger_rgb(const char *entity_id, uint8_t r, uint8_t g, uint8_t b) {
+    if (!entity_id || !entity_id[0]) return false;
+    Command cmd{};
+    cmd.type = CommandType::ActionRgb;
+    copy_str(cmd.arg1, entity_id);
+    cmd.rgb[0] = r;
+    cmd.rgb[1] = g;
+    cmd.rgb[2] = b;
+    return enqueue(cmd);
+}
+
+bool panel_set_rotation(int degrees) {
+    if (degrees != 0 && degrees != 90 && degrees != 180 && degrees != 270) return false;
+    Command cmd{};
+    cmd.type = CommandType::SetRotation;
+    cmd.value = degrees;
     return enqueue(cmd);
 }
 

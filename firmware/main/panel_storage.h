@@ -18,3 +18,7 @@ bool panel_storage_load(PanelCredentials &out);
 bool panel_storage_save(const PanelCredentials &credentials);
 /** Erase the persisted credential record. */
 bool panel_storage_clear();
+/** Load persisted display rotation angle in degrees (0, 90, 180, or 270). */
+int panel_storage_load_rotation();
+/** Persist display rotation angle in degrees (0, 90, 180, or 270). */
+bool panel_storage_save_rotation(int degrees);

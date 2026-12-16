@@ -1,11 +1,9 @@
 #include "panel_network.h"
 
-#include "esp_crt_bundle.h"
 #include "esp_event.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_netif.h"
-#include "esp_netif_sntp.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -14,7 +12,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <ctime>
 #include <vector>
 
 namespace {
@@ -26,7 +23,6 @@ EventGroupHandle_t station_events;
 esp_netif_t *station;
 bool wifi_initialized;
 bool wifi_started;
-bool time_started;
 volatile uint8_t last_reason;
 
 /** Track station lifecycle, DHCP leases, and disconnect reason codes. */
@@ -99,19 +95,6 @@ esp_err_t ensure_wifi_started() {
         xEventGroupWaitBits(station_events, sta_started, pdFALSE, pdTRUE, pdMS_TO_TICKS(3000));
     }
     return ESP_OK;
-}
-
-/** Synchronize wall-clock time via SNTP before TLS verifies certificate validity windows. */
-bool network_time() {
-    if (!time_started) {
-        esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
-        if (esp_netif_sntp_init(&config) != ESP_OK) return false;
-        time_started = true;
-    }
-    constexpr time_t earliest_valid = 1735689600; // 2025-01-01 UTC
-    return std::time(nullptr) >= earliest_valid ||
-           (esp_netif_sntp_sync_wait(pdMS_TO_TICKS(7000)) == ESP_OK &&
-            std::time(nullptr) >= earliest_valid);
 }
 } // namespace
 
@@ -273,40 +256,71 @@ void panel_wifi_disconnect() {
 }
 
 int panel_http_request(const char *origin, const char *route, const char *payload,
-                       const char *token, char *response, size_t capacity) {
-    if (!origin || !route || !response || capacity < 2) return 0;
-    const bool is_https = (std::strncmp(origin, "https://", 8) == 0);
-    if (is_https && !network_time()) {
-        ESP_LOGW(tag, "event=time_sync_failed");
+                       const char *token, char *response, size_t capacity,
+                       char *err_detail, size_t err_capacity) {
+    auto set_err = [&](const char *msg) {
+        if (err_detail && err_capacity > 0) {
+            std::snprintf(err_detail, err_capacity, "%s", msg ? msg : "");
+        }
+    };
+    set_err("");
+
+    if (!origin || !route || !response || capacity < 2) {
+        set_err("ongeldige parameters");
         return 0;
     }
 
     char url[256];
     if (std::snprintf(url, sizeof(url), "%s%s", origin, route) >= static_cast<int>(sizeof(url))) {
+        set_err("URL te lang");
         return 0;
     }
 
+    // Local LAN HTTPS without CA/CN verification or external SNTP, so HA works fully offline.
     esp_http_client_config_t config{};
     config.url = url;
     config.method = payload ? HTTP_METHOD_POST : HTTP_METHOD_GET;
-    if (is_https) {
-        config.crt_bundle_attach = esp_crt_bundle_attach;
-    }
+    config.skip_cert_common_name_check = true;
+    config.buffer_size = 4096;
+    config.buffer_size_tx = 2048;
     config.disable_auto_redirect = true;
     config.max_authorization_retries = -1;
-    config.timeout_ms = 6000;
+    config.timeout_ms = 8000;
 
     esp_http_client_handle_t client = esp_http_client_init(&config);
-    if (!client) return 0;
+    if (!client) {
+        set_err("HTTP-client init mislukt");
+        return 0;
+    }
 
     int status = 0;
     do {
-        if (esp_http_client_set_header(client, "Accept", "application/json") != ESP_OK) break;
-        if (payload && esp_http_client_set_header(client, "Content-Type", "application/json") != ESP_OK) break;
-        if (token && esp_http_client_set_header(client, "X-Home-Control-Token", token) != ESP_OK) break;
+        if (esp_http_client_set_header(client, "Accept", "application/json") != ESP_OK) {
+            set_err("header-fout");
+            break;
+        }
+        if (payload && esp_http_client_set_header(client, "Content-Type", "application/json") != ESP_OK) {
+            set_err("header-fout");
+            break;
+        }
+        if (token && esp_http_client_set_header(client, "X-Home-Control-Token", token) != ESP_OK) {
+            set_err("header-fout");
+            break;
+        }
 
         const int length = payload ? static_cast<int>(std::strlen(payload)) : 0;
-        if (esp_http_client_open(client, length) != ESP_OK) break;
+        const esp_err_t open_err = esp_http_client_open(client, length);
+        if (open_err != ESP_OK) {
+            ESP_LOGW(tag, "event=http_open_failed url=%s err=%s", url, esp_err_to_name(open_err));
+            if (std::strstr(origin, ".local") != nullptr) {
+                set_err("kan .local niet vinden; gebruik het IP-adres (bijv. http://192.168.x.x:8123)");
+            } else {
+                char msg[96];
+                std::snprintf(msg, sizeof(msg), "verbinding mislukt (%s)", esp_err_to_name(open_err));
+                set_err(msg);
+            }
+            break;
+        }
 
         int sent = 0;
         while (sent < length) {
@@ -314,17 +328,38 @@ int panel_http_request(const char *origin, const char *route, const char *payloa
             if (count <= 0) break;
             sent += count;
         }
-        if (sent != length) break;
+        if (sent != length) {
+            ESP_LOGW(tag, "event=http_write_failed sent=%d expected=%d", sent, length);
+            set_err("versturen mislukt");
+            break;
+        }
 
         const int64_t declared = esp_http_client_fetch_headers(client);
-        if (declared < 0 && !esp_http_client_is_chunked_response(client)) break;
+        if (declared < 0 && !esp_http_client_is_chunked_response(client)) {
+            ESP_LOGW(tag, "event=http_fetch_headers_failed declared=%lld", static_cast<long long>(declared));
+            set_err("geen geldig HTTP-antwoord (headers)");
+            break;
+        }
 
         status = esp_http_client_get_status_code(client);
-        if (status != 200) break;
+        if (status != 200) {
+            ESP_LOGW(tag, "event=http_non_200 url=%s status=%d", url, status);
+            if (status >= 300 && status < 400) {
+                set_err("server stuurt door (3xx); probeer https://");
+            } else if (status == 404) {
+                set_err("HTTP 404: endpoint niet gevonden (HA herstart na installatie?)");
+            } else {
+                char msg[64];
+                std::snprintf(msg, sizeof(msg), "HTTP %d", status);
+                set_err(msg);
+            }
+            break;
+        }
 
         status = 0;
         if (declared >= static_cast<int64_t>(capacity)) {
             ESP_LOGW(tag, "event=http_response_too_large bytes=%lld", static_cast<long long>(declared));
+            set_err("antwoord te groot");
             break;
         }
 
@@ -341,10 +376,15 @@ int panel_http_request(const char *origin, const char *route, const char *payloa
             used += static_cast<size_t>(count);
         }
 
-        if (!read_error && used > 0 && !std::memchr(response, '\0', used) &&
-            esp_http_client_is_complete_data_received(client)) {
+        const bool complete = esp_http_client_is_complete_data_received(client) ||
+                              (declared > 0 && static_cast<int64_t>(used) == declared);
+        if (!read_error && used > 0 && !std::memchr(response, '\0', used) && complete) {
             response[used] = '\0';
             status = 200;
+        } else {
+            ESP_LOGW(tag, "event=http_read_incomplete used=%zu declared=%lld read_err=%d complete=%d",
+                     used, static_cast<long long>(declared), read_error ? 1 : 0, complete ? 1 : 0);
+            set_err("onvolledig antwoord ontvangen");
         }
     } while (false);
 

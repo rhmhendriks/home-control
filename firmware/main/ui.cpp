@@ -20,16 +20,29 @@ constexpr uint32_t col_muted = 0x9EA3AE;
 constexpr uint32_t col_warn_bg = 0x33241E;
 constexpr uint32_t col_warn_text = 0xE8B49A;
 
+constexpr struct {
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+} color_presets[] = {
+    {0xFF, 0x64, 0x64}, {0xFF, 0xB9, 0x6A}, {0xFF, 0xE8, 0xA6}, {0xA2, 0xD4, 0xA0}, {0x72, 0xCD, 0xD4},
+    {0x7B, 0x9F, 0xE6}, {0xAC, 0x91, 0xEB}, {0xED, 0x9C, 0xCE}, {0x4A, 0x6C, 0xF7}, {0xFF, 0xFF, 0xFF},
+};
+
 Page current = Page::Ambient;
 uint32_t last_touch;
 lv_obj_t *root;
-// Static snapshot avoids putting large buffers on the LVGL task stack.
+// Static snapshot avoids putting large structs on the LVGL task stack.
 PanelSnapshot snapshot{};
 bool snapshot_valid;
 bool wizard_seen;
 bool reset_confirm;
 bool show_password;
+bool slider_dragging;
+bool pending_rerender;
 char selected_ssid[33]{};
+char dialog_light_id[129]{};
+bool dialog_color_mode;
 lv_obj_t *status_label;
 lv_obj_t *first_field;
 lv_obj_t *secret_field;
@@ -46,6 +59,7 @@ void activity(lv_event_t *) { last_touch = lv_tick_get(); }
 void select_page(lv_event_t *event) {
     last_touch = lv_tick_get();
     reset_confirm = false;
+    dialog_light_id[0] = '\0';
     current = static_cast<Page>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
     ESP_LOGI("ui", "event=navigate page=%s", page_title(current));
     render();
@@ -104,7 +118,7 @@ lv_obj_t *row(lv_obj_t *parent, int width, int height, int gap = 12) {
 lv_obj_t *button(lv_obj_t *parent, const char *caption, lv_event_cb_t callback,
                  void *arg = nullptr, bool primary = true) {
     lv_obj_t *obj = lv_button_create(parent);
-    lv_obj_set_height(obj, 48);
+    lv_obj_set_height(obj, 46);
     lv_obj_set_style_radius(obj, 12, 0);
     lv_obj_set_style_bg_color(obj, lv_color_hex(primary ? 0x294A44 : 0x22262D), 0);
     lv_obj_set_style_border_width(obj, 1, 0);
@@ -113,6 +127,33 @@ lv_obj_t *button(lv_obj_t *parent, const char *caption, lv_event_cb_t callback,
     lv_obj_add_event_cb(obj, callback, LV_EVENT_CLICKED, arg);
     lv_obj_center(text(obj, caption, &lv_font_montserrat_16, col_text));
     return obj;
+}
+
+/** Create a circular power toggle button matching the prototype tile design. */
+lv_obj_t *power_button(lv_obj_t *parent, bool active, lv_event_cb_t callback, void *arg) {
+    lv_obj_t *obj = lv_button_create(parent);
+    lv_obj_set_size(obj, 44, 44);
+    lv_obj_set_style_radius(obj, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(obj, lv_color_hex(active ? 0x294A44 : 0x23272F), 0);
+    lv_obj_set_style_border_width(obj, 1, 0);
+    lv_obj_set_style_border_color(obj, lv_color_hex(active ? col_accent : col_card_border), 0);
+    lv_obj_set_style_shadow_width(obj, 0, 0);
+    lv_obj_add_event_cb(obj, callback, LV_EVENT_CLICKED, arg);
+    lv_obj_center(text(obj, LV_SYMBOL_POWER, &lv_font_montserrat_16, active ? col_accent : col_text));
+    return obj;
+}
+
+/** Create a minimalist turquoise-accent slider. */
+lv_obj_t *accent_slider(lv_obj_t *parent, int min_v, int max_v, int val) {
+    lv_obj_t *sl = lv_slider_create(parent);
+    lv_slider_set_range(sl, min_v, max_v);
+    lv_slider_set_value(sl, val, LV_ANIM_OFF);
+    lv_obj_set_height(sl, 10);
+    lv_obj_set_style_bg_color(sl, lv_color_hex(0x2C3038), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(sl, lv_color_hex(col_accent), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(sl, lv_color_hex(col_text), LV_PART_KNOB);
+    lv_obj_set_style_pad_all(sl, 5, LV_PART_KNOB);
+    return sl;
 }
 
 /** Style a wizard text input field. */
@@ -186,7 +227,7 @@ void populate_wifi_list() {
         return;
     }
     if (snapshot.wifi_network_count == 0) {
-        lv_obj_t *empty = text(wifi_list, "Geen netwerken gevonden. Tik op Vernieuwen of vul SSID handmatig in.",
+        lv_obj_t *empty = text(wifi_list, "Geen netwerken gevonden. Tik op Scan of vul SSID handmatig in.",
                                &lv_font_montserrat_14, col_muted);
         lv_obj_set_width(empty, LV_PCT(100));
         lv_label_set_long_mode(empty, LV_LABEL_LONG_WRAP);
@@ -261,6 +302,134 @@ void toggle_entity(lv_event_t *event) {
     last_touch = lv_tick_get();
 }
 
+/** Activate a room scene via Home Assistant. */
+void activate_scene(lv_event_t *event) {
+    const auto index = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    if (index < snapshot.entity_count && index < 72) {
+        panel_trigger_action(snapshot.entities[index].id, "turn_on");
+    }
+    last_touch = lv_tick_get();
+}
+
+/** Track slider press/release so background polls do not interrupt dragging. */
+void slider_press_cb(lv_event_t *event) {
+    const lv_event_code_t code = lv_event_get_code(event);
+    slider_dragging = (code == LV_EVENT_PRESSED);
+    last_touch = lv_tick_get();
+}
+
+/** Send dimmed brightness percentage to HA when user releases the light slider. */
+void light_brightness_cb(lv_event_t *event) {
+    const lv_event_code_t code = lv_event_get_code(event);
+    auto *slider = static_cast<lv_obj_t *>(lv_event_get_target(event));
+    const auto index = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    if (code == LV_EVENT_PRESSED) {
+        slider_dragging = true;
+    } else if (code == LV_EVENT_VALUE_CHANGED) {
+        lv_obj_t *parent = lv_obj_get_parent(slider);
+        lv_obj_t *val_lbl = parent ? lv_obj_get_child(parent, 1) : nullptr;
+        if (val_lbl) lv_label_set_text_fmt(val_lbl, "%d%%", static_cast<int>(lv_slider_get_value(slider)));
+    } else if (code == LV_EVENT_RELEASED) {
+        slider_dragging = false;
+        if (index < snapshot.entity_count && index < 72) {
+            panel_trigger_action(snapshot.entities[index].id, "set_brightness",
+                                 static_cast<int>(lv_slider_get_value(slider)));
+        }
+        if (pending_rerender) {
+            pending_rerender = false;
+            render();
+        }
+    }
+    last_touch = lv_tick_get();
+}
+
+/** Send per-entity Kelvin color temperature to HA when user releases the CT slider. */
+void light_kelvin_cb(lv_event_t *event) {
+    const lv_event_code_t code = lv_event_get_code(event);
+    auto *slider = static_cast<lv_obj_t *>(lv_event_get_target(event));
+    const auto index = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    if (code == LV_EVENT_PRESSED) {
+        slider_dragging = true;
+    } else if (code == LV_EVENT_VALUE_CHANGED) {
+        lv_obj_t *parent = lv_obj_get_parent(slider);
+        lv_obj_t *val_lbl = parent ? lv_obj_get_child(parent, 1) : nullptr;
+        if (val_lbl) lv_label_set_text_fmt(val_lbl, "%d K", static_cast<int>(lv_slider_get_value(slider)));
+    } else if (code == LV_EVENT_RELEASED) {
+        slider_dragging = false;
+        if (index < snapshot.entity_count && index < 72) {
+            panel_trigger_action(snapshot.entities[index].id, "set_kelvin",
+                                 static_cast<int>(lv_slider_get_value(slider)));
+        }
+        if (pending_rerender) {
+            pending_rerender = false;
+            render();
+        }
+    }
+    last_touch = lv_tick_get();
+}
+
+/** Send selected RGB preset swatch to HA for the active popup light. */
+void light_color_cb(lv_event_t *event) {
+    const auto preset_idx = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    if (dialog_light_id[0] && preset_idx < sizeof(color_presets) / sizeof(*color_presets)) {
+        const auto &c = color_presets[preset_idx];
+        dialog_color_mode = true;
+        panel_trigger_rgb(dialog_light_id, c.r, c.g, c.b);
+    }
+    last_touch = lv_tick_get();
+}
+
+/** Open the advanced light settings popup for a CT/RGB-capable light. */
+void open_light_dialog(lv_event_t *event) {
+    const auto index = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    if (index < snapshot.entity_count && index < 72) {
+        const PanelEntity &e = snapshot.entities[index];
+        std::snprintf(dialog_light_id, sizeof(dialog_light_id), "%s", e.id);
+        dialog_color_mode = (e.light_caps & LIGHT_CAP_COLOR) &&
+                            (!(e.light_caps & LIGHT_CAP_CT) || e.color_active);
+        render();
+    }
+    last_touch = lv_tick_get();
+}
+
+/** Switch between Wit (Kelvin) and Kleur (RGB) tabs inside the light popup. */
+void switch_dialog_mode(lv_event_t *event) {
+    dialog_color_mode = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)) != 0;
+    render();
+    last_touch = lv_tick_get();
+}
+
+/** Close the active light settings popup. */
+void close_light_dialog(lv_event_t *) {
+    dialog_light_id[0] = '\0';
+    render();
+    last_touch = lv_tick_get();
+}
+
+/** Send room media player volume slider value to HA on release. */
+void media_volume_cb(lv_event_t *event) {
+    const lv_event_code_t code = lv_event_get_code(event);
+    auto *slider = static_cast<lv_obj_t *>(lv_event_get_target(event));
+    if (code == LV_EVENT_PRESSED) {
+        slider_dragging = true;
+    } else if (code == LV_EVENT_VALUE_CHANGED) {
+        lv_obj_t *parent = lv_obj_get_parent(slider);
+        lv_obj_t *val_lbl = parent ? lv_obj_get_child(parent, 2) : nullptr;
+        if (val_lbl) lv_label_set_text_fmt(val_lbl, "%d%%", static_cast<int>(lv_slider_get_value(slider)));
+    } else if (code == LV_EVENT_RELEASED) {
+        slider_dragging = false;
+        if (snapshot.has_media_player) {
+            panel_trigger_action(snapshot.media_player.base.id, "volume_set",
+                                 static_cast<int>(lv_slider_get_value(slider)));
+        }
+        if (pending_rerender) {
+            pending_rerender = false;
+            render();
+        }
+    }
+    last_touch = lv_tick_get();
+}
+
 /** Trigger an action on the configured default media player. */
 void media_action(lv_event_t *event) {
     const char *action = static_cast<const char *>(lv_event_get_user_data(event));
@@ -273,6 +442,15 @@ void media_action(lv_event_t *event) {
 /** Trigger a manual dashboard refresh from Home. */
 void refresh_home(lv_event_t *) {
     panel_request_refresh();
+    last_touch = lv_tick_get();
+}
+
+/** Persist a new screen orientation (0, 90, 180, 270) and reboot into it. */
+void select_rotation(lv_event_t *event) {
+    const int degrees = static_cast<int>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
+    if (degrees == snapshot.rotation_degrees) return;
+    if (status_label) lv_label_set_text(status_label, "Schermstand opslaan en herstarten...");
+    panel_set_rotation(degrees);
     last_touch = lv_tick_get();
 }
 
@@ -298,7 +476,11 @@ void format_state(const PanelEntity &entity, char *out, size_t cap) {
     if (!entity.state[0]) {
         std::snprintf(out, cap, "Niet beschikbaar");
     } else if (std::strcmp(entity.state, "on") == 0) {
-        std::snprintf(out, cap, "Aan");
+        if ((entity.light_caps & LIGHT_CAP_DIM) && entity.brightness >= 0) {
+            std::snprintf(out, cap, "%d%%", static_cast<int>(entity.brightness));
+        } else {
+            std::snprintf(out, cap, "Aan");
+        }
     } else if (std::strcmp(entity.state, "off") == 0) {
         std::snprintf(out, cap, "Uit");
     } else if (std::strcmp(entity.state, "playing") == 0) {
@@ -314,7 +496,7 @@ void format_state(const PanelEntity &entity, char *out, size_t cap) {
     }
 }
 
-/** Render the first-boot setup wizard (Wi-Fi -> HA pairing -> display profile selection). */
+/** Render the first-boot setup wizard (Wi-Fi picker -> HA pairing -> display profile selection). */
 void wizard() {
     lv_obj_set_flex_flow(root, LV_FLEX_FLOW_COLUMN);
     lv_obj_t *content = column(root, LV_PCT(100), LV_PCT(100), 10);
@@ -370,7 +552,6 @@ void wizard() {
         lv_obj_set_flex_flow(top, portrait ? LV_FLEX_FLOW_COLUMN : LV_FLEX_FLOW_ROW);
         lv_obj_set_style_pad_gap(top, 16, 0);
 
-        // Left pane: scanned available Wi-Fi networks list + Refresh button.
         lv_obj_t *net_pane = column(top, portrait ? LV_PCT(100) : LV_PCT(50),
                                     portrait ? 190 : LV_PCT(100), 8);
         lv_obj_t *net_head = row(net_pane, LV_PCT(100), LV_SIZE_CONTENT, 8);
@@ -384,7 +565,6 @@ void wizard() {
         lv_obj_set_scrollable(wifi_list, true);
         populate_wifi_list();
 
-        // Right pane: chosen SSID, password (with show/hide toggle), and Connect button.
         lv_obj_t *form_pane = column(top, portrait ? LV_PCT(100) : LV_PCT(48),
                                      portrait ? LV_SIZE_CONTENT : LV_PCT(100), 10);
         text(form_pane, "Gekozen netwerk", &lv_font_montserrat_16, col_text);
@@ -416,7 +596,7 @@ void wizard() {
         lv_obj_t *form = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
         lv_obj_t *left = column(form, 0, LV_SIZE_CONTENT, 8);
         lv_obj_set_flex_grow(left, 1);
-        first_field = input_field(left, "http://192.168.1.10:8123 of https://...",
+        first_field = input_field(left, "https://192.168.1.10:8123 of http://...",
                                   snapshot.origin, false, focus_field);
         secret_field = input_field(left, "Eenmalige koppelcode (XXXX-XXXX)",
                                    nullptr, false, focus_field);
@@ -468,8 +648,111 @@ void wizard() {
     }
 }
 
-/** Render a responsive grid of entity tiles for Lights, Switches, or Devices. */
-void entity_section(lv_obj_t *parent, const char *heading, PanelGroup group, bool interactive, bool portrait) {
+/** Render capability-aware Light tiles matching prototype/app.js lightTile(). */
+void light_section(lv_obj_t *parent, bool portrait) {
+    size_t count = 0;
+    for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
+        if (snapshot.groups[i] == PanelGroup::Light) ++count;
+    }
+    text(parent, "Licht", &lv_font_montserrat_20, col_text);
+    if (count == 0) {
+        text(parent, "Geen verlichting toegewezen aan deze kamer in Home Assistant.",
+             &lv_font_montserrat_14, col_muted);
+        return;
+    }
+
+    lv_obj_t *grid = lv_obj_create(parent);
+    clear_box(grid);
+    lv_obj_set_width(grid, LV_PCT(100));
+    lv_obj_set_height(grid, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_style_pad_row(grid, 10, 0);
+    lv_obj_set_style_pad_column(grid, 10, 0);
+
+    const int tile_pct = portrait ? 48 : 31;
+    for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
+        if (snapshot.groups[i] != PanelGroup::Light) continue;
+        const PanelEntity &e = snapshot.entities[i];
+        const bool is_on = std::strcmp(e.state, "on") == 0;
+        const bool can_dim = (e.light_caps & LIGHT_CAP_DIM) != 0;
+        const bool can_ct = (e.light_caps & LIGHT_CAP_CT) != 0;
+        const bool can_color = (e.light_caps & LIGHT_CAP_COLOR) != 0;
+
+        lv_obj_t *tile = column(grid, LV_PCT(tile_pct), LV_SIZE_CONTENT, 10);
+        style_card(tile, is_on);
+
+        // Header: light name + state + circular power button.
+        lv_obj_t *head = row(tile, LV_PCT(100), LV_SIZE_CONTENT, 8);
+        lv_obj_set_flex_align(head, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+        lv_obj_t *meta = column(head, 0, LV_SIZE_CONTENT, 2);
+        lv_obj_set_flex_grow(meta, 1);
+        lv_obj_t *name_lbl = text(meta, e.name, &lv_font_montserrat_16, col_text);
+        lv_obj_set_width(name_lbl, LV_PCT(100));
+        lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_DOT);
+
+        char state_buf[64];
+        format_state(e, state_buf, sizeof(state_buf));
+        text(meta, state_buf, &lv_font_montserrat_14, is_on ? col_accent : col_muted);
+
+        power_button(head, is_on, toggle_entity, reinterpret_cast<void *>(i));
+
+        // Inline brightness slider only when dimming is supported.
+        if (can_dim) {
+            lv_obj_t *srow = row(tile, LV_PCT(100), LV_SIZE_CONTENT, 10);
+            lv_obj_set_flex_align(srow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            const int bri = (e.brightness >= 1 && e.brightness <= 100) ? e.brightness : (is_on ? 100 : 1);
+            lv_obj_t *sl = accent_slider(srow, 1, 100, bri);
+            lv_obj_set_flex_grow(sl, 1);
+            lv_obj_add_event_cb(sl, light_brightness_cb, LV_EVENT_PRESSED, reinterpret_cast<void *>(i));
+            lv_obj_add_event_cb(sl, light_brightness_cb, LV_EVENT_VALUE_CHANGED, reinterpret_cast<void *>(i));
+            lv_obj_add_event_cb(sl, light_brightness_cb, LV_EVENT_RELEASED, reinterpret_cast<void *>(i));
+            char bbuf[16];
+            std::snprintf(bbuf, sizeof(bbuf), "%d%%", bri);
+            text(srow, bbuf, &lv_font_montserrat_14, col_muted);
+        }
+
+        // Color / Kelvin detail trigger only when CT or color is supported.
+        if (can_ct || can_color) {
+            lv_obj_t *det = lv_button_create(tile);
+            lv_obj_set_width(det, LV_PCT(100));
+            lv_obj_set_height(det, 36);
+            lv_obj_set_style_bg_color(det, lv_color_hex(0x22262E), 0);
+            lv_obj_set_style_border_width(det, 0, 0);
+            lv_obj_set_style_radius(det, 10, 0);
+            lv_obj_set_style_pad_hor(det, 10, 0);
+            lv_obj_set_style_shadow_width(det, 0, 0);
+            lv_obj_set_flex_flow(det, LV_FLEX_FLOW_ROW);
+            lv_obj_set_flex_align(det, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_add_event_cb(det, open_light_dialog, LV_EVENT_CLICKED, reinterpret_cast<void *>(i));
+
+            lv_obj_t *left = row(det, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 8);
+            lv_obj_set_flex_align(left, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_t *dot = lv_obj_create(left);
+            lv_obj_set_size(dot, 14, 14);
+            lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_border_width(dot, 0, 0);
+            lv_color_t swatch = e.has_rgb
+                                    ? lv_color_make(e.rgb[0], e.rgb[1], e.rgb[2])
+                                    : lv_color_hex(0xFFE0B2);
+            lv_obj_set_style_bg_color(dot, swatch, 0);
+
+            char dbuf[48];
+            if (can_color && (!can_ct || e.color_active)) {
+                std::snprintf(dbuf, sizeof(dbuf), "Kleur");
+            } else if (e.kelvin > 0) {
+                std::snprintf(dbuf, sizeof(dbuf), "%u K", static_cast<unsigned>(e.kelvin));
+            } else {
+                std::snprintf(dbuf, sizeof(dbuf), "Wit / Kleur");
+            }
+            text(left, dbuf, &lv_font_montserrat_14, col_text);
+            text(det, LV_SYMBOL_RIGHT, &lv_font_montserrat_14, col_muted);
+        }
+    }
+}
+
+/** Render Switch tiles (with circular power button) or read-only Device tiles. */
+void entity_section(lv_obj_t *parent, const char *heading, PanelGroup group, bool is_switch, bool portrait) {
     size_t count = 0;
     for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
         if (snapshot.groups[i] == group) ++count;
@@ -489,47 +772,181 @@ void entity_section(lv_obj_t *parent, const char *heading, PanelGroup group, boo
     const int tile_pct = portrait ? 48 : 31;
     for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
         if (snapshot.groups[i] != group) continue;
-        const PanelEntity &entity = snapshot.entities[i];
-        const bool is_on = std::strcmp(entity.state, "on") == 0;
+        const PanelEntity &e = snapshot.entities[i];
+        const bool is_on = std::strcmp(e.state, "on") == 0;
+        const bool unavailable = (e.state[0] == '\0');
 
-        lv_obj_t *tile = interactive ? lv_button_create(grid) : lv_obj_create(grid);
-        lv_obj_set_width(tile, LV_PCT(tile_pct));
-        lv_obj_set_height(tile, 86);
-        style_card(tile, interactive && is_on);
-        lv_obj_set_style_shadow_width(tile, 0, 0);
-        lv_obj_set_flex_flow(tile, LV_FLEX_FLOW_COLUMN);
-        lv_obj_set_flex_align(tile, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
-        if (interactive) {
-            lv_obj_add_event_cb(tile, toggle_entity, LV_EVENT_CLICKED, reinterpret_cast<void *>(i));
-        }
+        lv_obj_t *tile = row(grid, LV_PCT(tile_pct), 82, 8);
+        style_card(tile, is_switch && is_on);
+        lv_obj_set_flex_align(tile, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-        lv_obj_t *name_lbl = text(tile, entity.name, &lv_font_montserrat_16, col_text);
+        lv_obj_t *meta = column(tile, 0, LV_SIZE_CONTENT, 4);
+        lv_obj_set_flex_grow(meta, 1);
+        lv_obj_t *name_lbl = text(meta, e.name, &lv_font_montserrat_16,
+                                  unavailable ? col_muted : col_text);
         lv_obj_set_width(name_lbl, LV_PCT(100));
         lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_DOT);
 
         char state_buf[128];
-        format_state(entity, state_buf, sizeof(state_buf));
-        lv_obj_t *state_lbl = text(tile, state_buf, &lv_font_montserrat_14,
-                                   (interactive && is_on) ? col_accent : col_muted);
+        format_state(e, state_buf, sizeof(state_buf));
+        lv_obj_t *state_lbl = text(meta, state_buf, &lv_font_montserrat_14,
+                                   (is_switch && is_on) ? col_accent : col_muted);
         lv_obj_set_width(state_lbl, LV_PCT(100));
         lv_label_set_long_mode(state_lbl, LV_LABEL_LONG_DOT);
+
+        if (is_switch && !unavailable) {
+            power_button(tile, is_on, toggle_entity, reinterpret_cast<void *>(i));
+        }
     }
 }
 
-/** Render the room-scoped Home screen (widgets, default media player, lights, switches, devices). */
+/** Render the modal Light settings dialog (brightness, Wit/Kleur tabs, per-entity Kelvin, RGB swatches). */
+void render_light_dialog() {
+    if (!dialog_light_id[0]) return;
+    size_t idx = 72;
+    for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
+        if (snapshot.groups[i] == PanelGroup::Light &&
+            std::strcmp(snapshot.entities[i].id, dialog_light_id) == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx >= 72) {
+        dialog_light_id[0] = '\0';
+        return;
+    }
+
+    const PanelEntity &e = snapshot.entities[idx];
+    const bool is_on = std::strcmp(e.state, "on") == 0;
+    const bool can_dim = (e.light_caps & LIGHT_CAP_DIM) != 0;
+    const bool can_ct = (e.light_caps & LIGHT_CAP_CT) != 0;
+    const bool can_color = (e.light_caps & LIGHT_CAP_COLOR) != 0;
+
+    lv_obj_t *overlay = lv_obj_create(root);
+    lv_obj_add_flag(overlay, LV_OBJ_FLAG_FLOATING);
+    lv_obj_set_size(overlay, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_pos(overlay, 0, 0);
+    lv_obj_set_style_bg_color(overlay, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(overlay, LV_OPA_70, 0);
+    lv_obj_set_style_border_width(overlay, 0, 0);
+    lv_obj_set_style_radius(overlay, 0, 0);
+    lv_obj_set_flex_flow(overlay, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(overlay, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t *dlg = column(overlay, 480, LV_SIZE_CONTENT, 14);
+    lv_obj_set_style_max_width(dlg, LV_PCT(92), 0);
+    lv_obj_set_style_bg_color(dlg, lv_color_hex(0x202226), 0);
+    lv_obj_set_style_bg_opa(dlg, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(dlg, 1, 0);
+    lv_obj_set_style_border_color(dlg, lv_color_hex(0x343842), 0);
+    lv_obj_set_style_radius(dlg, 18, 0);
+    lv_obj_set_style_pad_all(dlg, 20, 0);
+
+    // Dialog header
+    lv_obj_t *top = row(dlg, LV_PCT(100), LV_SIZE_CONTENT, 10);
+    lv_obj_set_flex_align(top, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_t *title_lbl = text(top, e.name, &lv_font_montserrat_24, col_text);
+    lv_obj_set_flex_grow(title_lbl, 1);
+    lv_label_set_long_mode(title_lbl, LV_LABEL_LONG_DOT);
+    lv_obj_t *close_btn = button(top, LV_SYMBOL_CLOSE, close_light_dialog, nullptr, false);
+    lv_obj_set_size(close_btn, 44, 42);
+
+    // Power row
+    lv_obj_t *prow = row(dlg, LV_PCT(100), LV_SIZE_CONTENT, 12);
+    lv_obj_set_flex_align(prow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    text(prow, "Ingeschakeld", &lv_font_montserrat_16, col_muted);
+    lv_obj_t *pbtn = button(prow, is_on ? "Aan" : "Uit", toggle_entity, reinterpret_cast<void *>(idx), is_on);
+    lv_obj_set_size(pbtn, 108, 40);
+
+    // Brightness slider
+    if (can_dim) {
+        text(dlg, "Helderheid", &lv_font_montserrat_16, col_text);
+        lv_obj_t *srow = row(dlg, LV_PCT(100), LV_SIZE_CONTENT, 12);
+        lv_obj_set_flex_align(srow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        const int bri = (e.brightness >= 1 && e.brightness <= 100) ? e.brightness : (is_on ? 100 : 1);
+        lv_obj_t *sl = accent_slider(srow, 1, 100, bri);
+        lv_obj_set_flex_grow(sl, 1);
+        lv_obj_add_event_cb(sl, light_brightness_cb, LV_EVENT_PRESSED, reinterpret_cast<void *>(idx));
+        lv_obj_add_event_cb(sl, light_brightness_cb, LV_EVENT_VALUE_CHANGED, reinterpret_cast<void *>(idx));
+        lv_obj_add_event_cb(sl, light_brightness_cb, LV_EVENT_RELEASED, reinterpret_cast<void *>(idx));
+        char bbuf[16];
+        std::snprintf(bbuf, sizeof(bbuf), "%d%%", bri);
+        text(srow, bbuf, &lv_font_montserrat_16, col_accent);
+    }
+
+    // Mode tabs when both CT and Color are supported
+    if (can_ct && can_color) {
+        lv_obj_t *tabs = row(dlg, LV_PCT(100), LV_SIZE_CONTENT, 10);
+        lv_obj_t *wit = button(tabs, "Wit", switch_dialog_mode, reinterpret_cast<void *>(0), !dialog_color_mode);
+        lv_obj_t *kleur = button(tabs, "Kleur", switch_dialog_mode, reinterpret_cast<void *>(1), dialog_color_mode);
+        lv_obj_set_flex_grow(wit, 1);
+        lv_obj_set_flex_grow(kleur, 1);
+    }
+
+    // Color swatches OR per-entity Kelvin slider
+    if (can_color && (!can_ct || dialog_color_mode)) {
+        text(dlg, "Kleur", &lv_font_montserrat_16, col_text);
+        lv_obj_t *swatches = lv_obj_create(dlg);
+        clear_box(swatches);
+        lv_obj_set_width(swatches, LV_PCT(100));
+        lv_obj_set_height(swatches, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(swatches, LV_FLEX_FLOW_ROW_WRAP);
+        lv_obj_set_style_pad_row(swatches, 12, 0);
+        lv_obj_set_style_pad_column(swatches, 14, 0);
+
+        for (size_t c = 0; c < sizeof(color_presets) / sizeof(*color_presets); ++c) {
+            lv_obj_t *sw = lv_button_create(swatches);
+            lv_obj_set_size(sw, 52, 52);
+            lv_obj_set_style_radius(sw, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_color(sw, lv_color_make(color_presets[c].r, color_presets[c].g, color_presets[c].b), 0);
+            lv_obj_set_style_border_width(sw, 2, 0);
+            lv_obj_set_style_border_color(sw, lv_color_hex(0x3A3F4A), 0);
+            lv_obj_set_style_shadow_width(sw, 0, 0);
+            lv_obj_add_event_cb(sw, light_color_cb, LV_EVENT_CLICKED, reinterpret_cast<void *>(c));
+        }
+    } else if (can_ct) {
+        const int min_k = e.min_kelvin ? static_cast<int>(e.min_kelvin) : 2000;
+        const int max_k = (e.max_kelvin > min_k) ? static_cast<int>(e.max_kelvin) : 6500;
+        const int cur_k = (e.kelvin >= min_k && e.kelvin <= max_k) ? static_cast<int>(e.kelvin)
+                                                                   : (min_k + max_k) / 2;
+        text(dlg, "Kleurtemperatuur", &lv_font_montserrat_16, col_text);
+        lv_obj_t *krow = row(dlg, LV_PCT(100), LV_SIZE_CONTENT, 12);
+        lv_obj_set_flex_align(krow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_t *sl = accent_slider(krow, min_k, max_k, cur_k);
+        lv_obj_set_flex_grow(sl, 1);
+        lv_obj_add_event_cb(sl, light_kelvin_cb, LV_EVENT_PRESSED, reinterpret_cast<void *>(idx));
+        lv_obj_add_event_cb(sl, light_kelvin_cb, LV_EVENT_VALUE_CHANGED, reinterpret_cast<void *>(idx));
+        lv_obj_add_event_cb(sl, light_kelvin_cb, LV_EVENT_RELEASED, reinterpret_cast<void *>(idx));
+        char kbuf[24];
+        std::snprintf(kbuf, sizeof(kbuf), "%d K", cur_k);
+        text(krow, kbuf, &lv_font_montserrat_16, col_accent);
+
+        char range_buf[48];
+        std::snprintf(range_buf, sizeof(range_buf), "Warm wit (%d K)  —  Koel wit (%d K)", min_k, max_k);
+        text(dlg, range_buf, &lv_font_montserrat_14, col_muted);
+    }
+
+    lv_obj_t *done = button(dlg, "Gereed", close_light_dialog, nullptr, true);
+    lv_obj_set_width(done, LV_PCT(100));
+}
+
+/** Render the room-scoped Home screen matching prototype/app.js + docs/ONTWERP.md. */
 void home(lv_obj_t *body, bool portrait) {
     lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100), 16);
     lv_obj_set_style_pad_all(content, 24, 0);
     lv_obj_set_scrollable(content, true);
 
-    // Header: display name, area subtitle, connection badge, refresh button.
+    // Header: display/room title, connection badge, refresh button.
     lv_obj_t *header = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
     lv_obj_set_flex_align(header, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
     lv_obj_t *title_col = column(header, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 2);
-    text(title_col, snapshot.display_name[0] ? snapshot.display_name : "Home", &lv_font_montserrat_28, col_text);
-    if (snapshot.area[0]) {
-        text(title_col, snapshot.area, &lv_font_montserrat_16, col_accent);
+    char heading_buf[110];
+    std::snprintf(heading_buf, sizeof(heading_buf), "%s.",
+                  snapshot.area[0] ? snapshot.area : (snapshot.display_name[0] ? snapshot.display_name : "Home"));
+    text(title_col, heading_buf, &lv_font_montserrat_28, col_text);
+    if (snapshot.display_name[0] && std::strcmp(snapshot.display_name, snapshot.area) != 0) {
+        text(title_col, snapshot.display_name, &lv_font_montserrat_14, col_accent);
     }
 
     lv_obj_t *header_right = row(header, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 10);
@@ -563,7 +980,7 @@ void home(lv_obj_t *body, bool portrait) {
         lv_label_set_long_mode(wtxt, LV_LABEL_LONG_WRAP);
     }
 
-    // Top widgets strip (e.g. temperature, humidity).
+    // Top widgets strip (e.g. room temperature, humidity).
     size_t widget_count = 0;
     for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
         if (snapshot.groups[i] == PanelGroup::Widget) ++widget_count;
@@ -591,18 +1008,19 @@ void home(lv_obj_t *body, bool portrait) {
         }
     }
 
-    // Configured default room media player card.
+    // Configured default room media player with inline volume slider.
     if (snapshot.has_media_player) {
         const PanelMediaPlayer &mp = snapshot.media_player;
         const bool playing = std::strcmp(mp.base.state, "playing") == 0;
-        lv_obj_t *card = row(content, LV_PCT(100), LV_SIZE_CONTENT, 14);
+        lv_obj_t *card = column(content, LV_PCT(100), LV_SIZE_CONTENT, 10);
         style_card(card, playing);
-        lv_obj_set_flex_align(card, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-        lv_obj_t *meta = column(card, 0, LV_SIZE_CONTENT, 4);
+        lv_obj_t *mtop = row(card, LV_PCT(100), LV_SIZE_CONTENT, 12);
+        lv_obj_set_flex_align(mtop, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+        lv_obj_t *meta = column(mtop, 0, LV_SIZE_CONTENT, 2);
         lv_obj_set_flex_grow(meta, 1);
         text(meta, mp.base.name, &lv_font_montserrat_14, col_accent);
-
         char headline[128];
         if (mp.title[0]) {
             std::snprintf(headline, sizeof(headline), "%s", mp.title);
@@ -612,44 +1030,60 @@ void home(lv_obj_t *body, bool portrait) {
         lv_obj_t *hl = text(meta, headline, &lv_font_montserrat_20, col_text);
         lv_obj_set_width(hl, LV_PCT(100));
         lv_label_set_long_mode(hl, LV_LABEL_LONG_DOT);
-
         if (mp.artist[0]) {
             lv_obj_t *art = text(meta, mp.artist, &lv_font_montserrat_14, col_muted);
             lv_obj_set_width(art, LV_PCT(100));
             lv_label_set_long_mode(art, LV_LABEL_LONG_DOT);
         }
 
-        lv_obj_t *controls = row(card, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 8);
-        lv_obj_set_flex_align(controls, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_t *vol_down = button(controls, LV_SYMBOL_MINUS, media_action,
-                                    const_cast<char *>("volume_down"), false);
-        lv_obj_set_size(vol_down, 46, 44);
-        if (mp.volume >= 0) {
-            char vbuf[16];
-            std::snprintf(vbuf, sizeof(vbuf), "%d%%", static_cast<int>(mp.volume));
-            text(controls, vbuf, &lv_font_montserrat_16, col_text);
-        }
-        lv_obj_t *vol_up = button(controls, LV_SYMBOL_PLUS, media_action,
-                                  const_cast<char *>("volume_up"), false);
-        lv_obj_set_size(vol_up, 46, 44);
-        lv_obj_t *pp = button(controls, playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY, media_action,
+        lv_obj_t *pp = button(mtop, playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY, media_action,
                               const_cast<char *>("media_play_pause"), true);
         lv_obj_set_size(pp, 54, 44);
+
+        // Inline volume slider matching prototype/app.js room media player
+        if (mp.volume >= 0) {
+            lv_obj_t *vrow = row(card, LV_PCT(100), LV_SIZE_CONTENT, 12);
+            lv_obj_set_flex_align(vrow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            text(vrow, LV_SYMBOL_VOLUME_MAX, &lv_font_montserrat_16, col_muted);
+            lv_obj_t *vsl = accent_slider(vrow, 0, 100, mp.volume);
+            lv_obj_set_flex_grow(vsl, 1);
+            lv_obj_add_event_cb(vsl, media_volume_cb, LV_EVENT_PRESSED, nullptr);
+            lv_obj_add_event_cb(vsl, media_volume_cb, LV_EVENT_VALUE_CHANGED, nullptr);
+            lv_obj_add_event_cb(vsl, media_volume_cb, LV_EVENT_RELEASED, nullptr);
+            char vbuf[16];
+            std::snprintf(vbuf, sizeof(vbuf), "%d%%", static_cast<int>(mp.volume));
+            text(vrow, vbuf, &lv_font_montserrat_14, col_muted);
+        }
     }
 
-    // Separate room sections: Lights, Switches, and remaining Devices ("Apparaten").
-    entity_section(content, "Verlichting", PanelGroup::Light, true, portrait);
+    // Room scenes chip row (if any scenes exist in the area).
+    size_t scene_count = 0;
+    for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
+        if (snapshot.groups[i] == PanelGroup::Scene) ++scene_count;
+    }
+    if (scene_count > 0) {
+        text(content, "Scènes", &lv_font_montserrat_20, col_text);
+        lv_obj_t *chips = lv_obj_create(content);
+        clear_box(chips);
+        lv_obj_set_width(chips, LV_PCT(100));
+        lv_obj_set_height(chips, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(chips, LV_FLEX_FLOW_ROW_WRAP);
+        lv_obj_set_style_pad_row(chips, 8, 0);
+        lv_obj_set_style_pad_column(chips, 8, 0);
+        for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
+            if (snapshot.groups[i] != PanelGroup::Scene) continue;
+            lv_obj_t *chip = button(chips, snapshot.entities[i].name, activate_scene,
+                                    reinterpret_cast<void *>(i), false);
+            lv_obj_set_width(chip, LV_SIZE_CONTENT);
+            lv_obj_set_height(chip, 42);
+            lv_obj_set_style_pad_hor(chip, 18, 0);
+        }
+    }
+
+    // Separate room categories: Licht (capability-based), Schakelaars, Apparaten.
+    light_section(content, portrait);
     entity_section(content, "Schakelaars", PanelGroup::Switch, true, portrait);
     entity_section(content, "Apparaten", PanelGroup::Device, false, portrait);
-
-    if (snapshot.entity_count == 0 && !snapshot.has_media_player) {
-        lv_obj_t *empty = column(content, LV_PCT(100), LV_SIZE_CONTENT, 6);
-        style_card(empty);
-        text(empty, "Nog geen apparaten in deze ruimte", &lv_font_montserrat_20, col_text);
-        text(empty,
-             "Wijs verlichting, schakelaars of sensoren toe aan deze kamer in Home Assistant om ze hier te tonen.",
-             &lv_font_montserrat_14, col_muted);
-    }
 }
 
 /** Render the ambient view (kept as-is per user request). */
@@ -659,7 +1093,6 @@ void ambient(lv_obj_t *body, bool portrait) {
                         reinterpret_cast<void *>(static_cast<uintptr_t>(Page::Home)));
     lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100));
     lv_obj_set_style_pad_all(content, 24, 0);
-    // Let taps on decorative content reach the ambient background.
     lv_obj_set_event_bubble(content, true);
     lv_obj_t *header = lv_obj_create(content);
     clear_box(header);
@@ -719,10 +1152,10 @@ void ambient(lv_obj_t *body, bool portrait) {
     text(content, "Home Assistant offline  ·  geen gegevens beschikbaar", &lv_font_montserrat_14);
 }
 
-/** Render secondary placeholder pages and the More/settings diagnostics page. */
+/** Render secondary placeholder pages and the More/settings page with Portrait/Landscape toggle. */
 void placeholder(lv_obj_t *body) {
-    lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100), 14);
-    lv_obj_set_style_pad_all(content, 28, 0);
+    lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100), 16);
+    lv_obj_set_style_pad_all(content, 24, 0);
     lv_obj_set_scrollable(content, true);
     text(content, page_title(current), &lv_font_montserrat_28, col_text);
     if (current != Page::More) {
@@ -730,6 +1163,39 @@ void placeholder(lv_obj_t *body) {
         return;
     }
 
+    // Screen orientation selector (persisted in NVS, reboots cleanly into new orientation).
+    lv_obj_t *rot_card = column(content, LV_PCT(100), LV_SIZE_CONTENT, 10);
+    style_card(rot_card);
+    text(rot_card, "Schermstand (oriëntatie)", &lv_font_montserrat_20, col_accent);
+    text(rot_card, "Kies landschap (1280×800) of portret (800×1280). Het paneel herstart kort om de nieuwe stand toe te passen.",
+         &lv_font_montserrat_14, col_muted);
+
+    lv_obj_t *rot_row = lv_obj_create(rot_card);
+    clear_box(rot_row);
+    lv_obj_set_width(rot_row, LV_PCT(100));
+    lv_obj_set_height(rot_row, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(rot_row, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_style_pad_row(rot_row, 8, 0);
+    lv_obj_set_style_pad_column(rot_row, 8, 0);
+
+    constexpr struct {
+        const char *label;
+        int deg;
+    } orientations[] = {
+        {"Landschap (90°)", 90},
+        {"Portret (0°)", 0},
+        {"Landschap (270°)", 270},
+        {"Portret (180°)", 180},
+    };
+    for (const auto &o : orientations) {
+        const bool active = (snapshot.rotation_degrees == o.deg);
+        lv_obj_t *btn = button(rot_row, o.label, select_rotation,
+                               reinterpret_cast<void *>(static_cast<uintptr_t>(o.deg)), active);
+        lv_obj_set_width(btn, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_hor(btn, 18, 0);
+    }
+
+    // Pairing info card.
     lv_obj_t *info = column(content, LV_PCT(100), LV_SIZE_CONTENT, 8);
     style_card(info);
     text(info, "Huidige koppeling", &lv_font_montserrat_20, col_accent);
@@ -809,8 +1275,12 @@ void render() {
     else lv_obj_set_height(body, LV_PCT(100));
 
     if (current == Page::Ambient) ambient(body, portrait);
-    else if (current == Page::Home) home(body, portrait);
-    else placeholder(body);
+    else if (current == Page::Home) {
+        home(body, portrait);
+        render_light_dialog();
+    } else {
+        placeholder(body);
+    }
 }
 
 /** Poll snapshot updates from the worker task and handle idle return to Ambient. */
@@ -828,18 +1298,27 @@ void ui_timer(lv_timer_t *) {
         last_touch = lv_tick_get();
     }
 
-    if (first || old_stage != snapshot.stage ||
+    const bool needs_render =
+        first || old_stage != snapshot.stage ||
         (old_revision != snapshot.revision &&
          (snapshot.stage == PanelStage::ProfileSelect ||
-          (snapshot.stage == PanelStage::Ready && (current == Page::Home || current == Page::More))))) {
-        render();
+          (snapshot.stage == PanelStage::Ready && (current == Page::Home || current == Page::More))));
+
+    if (needs_render) {
+        if (slider_dragging) {
+            pending_rerender = true;
+        } else {
+            pending_rerender = false;
+            render();
+        }
     } else if (old_revision != snapshot.revision && snapshot.stage != PanelStage::Ready) {
         if (status_label) lv_label_set_text(status_label, snapshot.message);
         if (snapshot.stage == PanelStage::WifiSetup && wifi_list) populate_wifi_list();
     }
 
     if (snapshot.stage != PanelStage::Ready) return;
-    if (current != Page::Ambient && idle_expired(lv_tick_get(), last_touch, idle_ms)) {
+    if (current != Page::Ambient && !dialog_light_id[0] &&
+        idle_expired(lv_tick_get(), last_touch, idle_ms)) {
         current = Page::Ambient;
         ESP_LOGI("ui", "event=idle_ambient");
         render();

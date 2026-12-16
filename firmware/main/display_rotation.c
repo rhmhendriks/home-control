@@ -10,9 +10,22 @@
 #if CONFIG_DEMO_LCD_ROTATION_HARDWARE
 static const char *TAG = "Rotation";
 #endif
+static int s_angle = CONFIG_DEMO_LCD_ROTATION_DEGREES;
 static int s_width, s_height;
 static uint16_t *s_pixels;
 static size_t s_pixel_capacity;
+
+void demo_display_rotation_set_degrees(int degrees)
+{
+    if (degrees == 0 || degrees == 90 || degrees == 180 || degrees == 270) {
+        s_angle = degrees;
+    }
+}
+
+int demo_display_rotation_get_degrees(void)
+{
+    return s_angle;
+}
 
 static esp_err_t rotated_draw(lv_display_t *display, esp_lcd_panel_handle_t panel,
                               int x1, int y1, int x2, int y2,
@@ -20,7 +33,7 @@ static esp_err_t rotated_draw(lv_display_t *display, esp_lcd_panel_handle_t pane
 {
     (void)display;
     (void)user_ctx;
-    const int angle = CONFIG_DEMO_LCD_ROTATION_DEGREES;
+    const int angle = s_angle;
     const int width = x2 - x1, height = y2 - y1;
     if (width <= 0 || height <= 0 || (size_t)width * height > s_pixel_capacity) {
         return ESP_ERR_INVALID_SIZE;
@@ -62,7 +75,7 @@ static esp_err_t rotated_touch(esp_lcd_touch_handle_t touch,
         if (points[i].x >= s_width || points[i].y >= s_height) continue;
         int x, y;
         demo_rotation_to_logical(points[i].x, points[i].y, s_width, s_height,
-                                 CONFIG_DEMO_LCD_ROTATION_DEGREES, &x, &y);
+                                 s_angle, &x, &y);
         points[valid] = points[i];
         points[valid].x = x;
         points[valid].y = y;
@@ -75,7 +88,7 @@ static esp_err_t rotated_touch(esp_lcd_touch_handle_t touch,
 esp_err_t demo_display_rotation_configure(const dev_display_lcd_config_t *lcd,
                                           esp_lv_adapter_display_config_t *config)
 {
-    const int angle = CONFIG_DEMO_LCD_ROTATION_DEGREES;
+    const int angle = s_angle;
     s_width = lcd->lcd_width;
     s_height = lcd->lcd_height;
     config->profile.rotation = angle;
@@ -171,7 +184,7 @@ esp_err_t demo_display_rotation_attach(lv_display_t *display)
 
 void demo_display_rotation_touch(esp_lv_adapter_touch_config_t *config)
 {
-    if (CONFIG_DEMO_LCD_ROTATION_DEGREES != 0) {
+    if (s_angle != 0) {
         config->callbacks.custom_touch_read = rotated_touch;
     }
 }
