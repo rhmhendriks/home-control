@@ -2,7 +2,10 @@
 # Combine with the selected board's sdkconfig.defaults.board (BMGR does this).
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_LV_COLOR_DEPTH_16=y
-CONFIG_LV_MEM_SIZE=65536
+# Use standard C malloc (backed by 32 MiB PSRAM + internal SRAM) instead of a fixed 64 KiB LVGL pool.
+# CONFIG_LV_USE_BUILTIN_MALLOC is not set
+CONFIG_LV_USE_CLIB_MALLOC=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
 # CONFIG_LV_USE_FREETYPE is not set
 # CONFIG_ESP_LVGL_ADAPTER_ENABLE_FREETYPE is not set
 # CONFIG_ESP_LVGL_ADAPTER_ENABLE_FS is not set

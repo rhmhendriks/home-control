@@ -286,6 +286,7 @@ void handle_fetch_media_catalog(const char *source, const char *filter, const ch
     copy_str(shared_snapshot.media_catalog_filter, filter);
     copy_str(shared_snapshot.media_catalog_country, ctry);
     shared_snapshot.media_catalog_loading = true;
+    shared_snapshot.media_toast[0] = '\0';
     ++shared_snapshot.revision;
     xSemaphoreGive(state_mutex);
 
@@ -419,39 +420,50 @@ void handle_toggle_radio_fav(const char *media_id, const char *name, const char 
     handle_fetch_media_catalog("radio", cur_filt, cur_ctry);
 }
 
-/** Fetch at most one queued 80x80 RGB565 cover art thumbnail into the PSRAM ring cache. */
+/** Fetch up to 3 queued 80x80 RGB565 cover art thumbnails into the PSRAM ring cache per idle pass. */
 void fetch_one_pending_art() {
     if (!art_cache || !active_creds.origin[0] || !active_creds.token[0] || !panel_wifi_is_connected()) return;
-    int slot_idx = -1;
-    char key[16]{};
-    xSemaphoreTake(state_mutex, portMAX_DELAY);
-    for (size_t i = 0; i < art_slots_max; ++i) {
-        if (art_cache[i].state == ArtState::Queued && art_cache[i].key[0]) {
-            slot_idx = static_cast<int>(i);
-            copy_str(key, art_cache[i].key);
-            break;
+    bool any_loaded = false;
+    for (int batch = 0; batch < 3; ++batch) {
+        if (uxQueueMessagesWaiting(command_queue) > 0) break;
+        int slot_idx = -1;
+        char key[16]{};
+        xSemaphoreTake(state_mutex, portMAX_DELAY);
+        for (size_t i = 0; i < art_slots_max; ++i) {
+            if (art_cache[i].state == ArtState::Queued && art_cache[i].key[0]) {
+                slot_idx = static_cast<int>(i);
+                copy_str(key, art_cache[i].key);
+                break;
+            }
         }
-    }
-    xSemaphoreGive(state_mutex);
-    if (slot_idx < 0) return;
+        xSemaphoreGive(state_mutex);
+        if (slot_idx < 0) break;
 
-    char route[80];
-    std::snprintf(route, sizeof(route), "/api/home_control_center/media/art?key=%s", key);
-    size_t got = 0;
-    const int status = panel_http_get_binary(active_creds.origin, route, active_creds.token,
-                                             reinterpret_cast<uint8_t *>(http_buffer),
-                                             art_byte_size, got, active_creds.verify_tls);
-    xSemaphoreTake(state_mutex, portMAX_DELAY);
-    if (std::strcmp(art_cache[slot_idx].key, key) == 0) {
-        if (status == 200 && got == art_byte_size) {
-            std::memcpy(art_cache[slot_idx].pixels, http_buffer, art_byte_size);
-            art_cache[slot_idx].state = ArtState::Ready;
-            ++shared_snapshot.revision;
-        } else {
-            art_cache[slot_idx].state = ArtState::Failed;
+        char route[80];
+        std::snprintf(route, sizeof(route), "/api/home_control_center/media/art?key=%s", key);
+        size_t got = 0;
+        const int status = panel_http_get_binary(active_creds.origin, route, active_creds.token,
+                                                 reinterpret_cast<uint8_t *>(http_buffer),
+                                                 art_byte_size, got, active_creds.verify_tls);
+        ESP_LOGI(tag, "event=art_fetch key=%s http=%d bytes=%zu int_free=%zu",
+                 key, status, got, heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        xSemaphoreTake(state_mutex, portMAX_DELAY);
+        if (std::strcmp(art_cache[slot_idx].key, key) == 0) {
+            if (status == 200 && got == art_byte_size) {
+                std::memcpy(art_cache[slot_idx].pixels, http_buffer, art_byte_size);
+                art_cache[slot_idx].state = ArtState::Ready;
+                any_loaded = true;
+            } else {
+                art_cache[slot_idx].state = ArtState::Failed;
+            }
         }
+        xSemaphoreGive(state_mutex);
     }
-    xSemaphoreGive(state_mutex);
+    if (any_loaded) {
+        xSemaphoreTake(state_mutex, portMAX_DELAY);
+        ++shared_snapshot.revision;
+        xSemaphoreGive(state_mutex);
+    }
 }
 
 /** Scan nearby 2.4 GHz Wi-Fi networks and publish the list to the wizard UI. */
