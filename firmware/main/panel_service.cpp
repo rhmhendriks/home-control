@@ -38,11 +38,24 @@ enum class CommandType : uint8_t {
     ResetSetup,
 };
 
+constexpr size_t art_slots_max = 12;
+constexpr uint16_t art_dim = 80;
+constexpr size_t art_byte_size = static_cast<size_t>(art_dim) * art_dim * 2;
+
+enum class ArtState : uint8_t { Empty, Queued, Ready, Failed };
+struct ArtSlot {
+    char key[16];
+    ArtState state;
+    uint32_t last_used;
+    uint8_t pixels[art_byte_size];
+};
+
 struct Command {
     CommandType type;
     char arg1[193];
     char arg2[193];
     char arg3[97];
+    char arg4[24];
     int value;
     uint8_t rgb[3];
 };
@@ -51,6 +64,8 @@ SemaphoreHandle_t state_mutex;
 QueueHandle_t command_queue;
 PanelSnapshot *shared_snapshot_ptr;
 PanelSnapshot *scratch_snapshot_ptr;
+ArtSlot *art_cache;
+uint32_t art_use_clock;
 PanelCredentials active_creds{};
 char pending_session[97]{};
 char active_energy_period[10] = "day";
@@ -262,12 +277,14 @@ void execute_action(const char *entity_id, const char *action, int value, const 
     }
 }
 
-/** Fetch Radio Browser or Spotify catalog items asynchronously into shared_snapshot. */
-void handle_fetch_media_catalog(const char *source, const char *filter) {
+/** Fetch Radio Browser (by country) or Spotify catalog items asynchronously into shared_snapshot. */
+void handle_fetch_media_catalog(const char *source, const char *filter, const char *country) {
     if (!active_creds.origin[0] || !active_creds.token[0]) return;
+    const char *ctry = (country && country[0]) ? country : "NL";
     xSemaphoreTake(state_mutex, portMAX_DELAY);
     copy_str(shared_snapshot.media_catalog_source, source);
     copy_str(shared_snapshot.media_catalog_filter, filter);
+    copy_str(shared_snapshot.media_catalog_country, ctry);
     shared_snapshot.media_catalog_loading = true;
     ++shared_snapshot.revision;
     xSemaphoreGive(state_mutex);
@@ -282,9 +299,10 @@ void handle_fetch_media_catalog(const char *source, const char *filter) {
         return;
     }
 
-    char path[128];
-    std::snprintf(path, sizeof(path), "/api/home_control_center/media/catalog?source=%s&filter=%s",
-                  source, filter);
+    char path[160];
+    std::snprintf(path, sizeof(path),
+                  "/api/home_control_center/media/catalog?source=%s&filter=%s&country=%s",
+                  source, filter, ctry);
     const int status = panel_http_request(active_creds.origin, path, nullptr, active_creds.token,
                                           http_buffer, response_capacity, active_creds.verify_tls);
     if (status == 401) {
@@ -299,24 +317,31 @@ void handle_fetch_media_catalog(const char *source, const char *filter) {
     if (parsed) {
         copy_str(shared_snapshot.media_catalog_source, scratch_snapshot.media_catalog_source);
         copy_str(shared_snapshot.media_catalog_filter, scratch_snapshot.media_catalog_filter);
+        copy_str(shared_snapshot.media_catalog_country, scratch_snapshot.media_catalog_country);
         shared_snapshot.media_catalog_ready = scratch_snapshot.media_catalog_ready;
         copy_str(shared_snapshot.media_catalog_message, scratch_snapshot.media_catalog_message);
         shared_snapshot.media_catalog_count = scratch_snapshot.media_catalog_count;
         for (size_t i = 0; i < scratch_snapshot.media_catalog_count && i < 24; ++i) {
             shared_snapshot.media_catalog[i] = scratch_snapshot.media_catalog[i];
         }
+        ESP_LOGI(tag, "event=media_catalog_loaded src=%s filt=%s country=%s count=%zu int_free=%zu",
+                 shared_snapshot.media_catalog_source, shared_snapshot.media_catalog_filter,
+                 shared_snapshot.media_catalog_country, shared_snapshot.media_catalog_count,
+                 heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     } else {
         shared_snapshot.media_catalog_ready = false;
         shared_snapshot.media_catalog_count = 0;
         copy_str(shared_snapshot.media_catalog_message,
-                 status == 404 ? "Update Home Control Center in HACS naar v0.0.5 en herstart HA."
+                 status == 404 ? "Update Home Control Center in HACS naar v0.0.6 en herstart HA."
                                : "Mediacatalogus kon niet worden geladen.");
+        ESP_LOGW(tag, "event=media_catalog_failed src=%s http=%d int_free=%zu",
+                 source, status, heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     }
     ++shared_snapshot.revision;
     xSemaphoreGive(state_mutex);
 }
 
-/** Play a Radio Browser or Spotify item on the chosen media_player. */
+/** Play a Radio Browser or Spotify item on the chosen media_player, surfacing HA feedback if blocked. */
 void handle_play_media(const char *player_id, const char *media_id, const char *media_type) {
     if (!active_creds.origin[0] || !active_creds.token[0]) return;
     cJSON *body = cJSON_CreateObject();
@@ -341,13 +366,29 @@ void handle_play_media(const char *player_id, const char *media_id, const char *
     if (status == 200) {
         scratch_snapshot = {};
         if (panel_parse_dashboard(http_buffer, scratch_snapshot)) {
+            xSemaphoreTake(state_mutex, portMAX_DELAY);
+            shared_snapshot.media_toast[0] = '\0';
+            xSemaphoreGive(state_mutex);
             apply_dashboard(scratch_snapshot, false);
         }
+    } else {
+        char msg[129] = "Afspelen mislukt. Controleer de gekozen speler.";
+        cJSON *err_root = cJSON_Parse(http_buffer);
+        if (err_root) {
+            const char *m = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(err_root, "message"));
+            if (m && m[0]) copy_str(msg, m);
+            cJSON_Delete(err_root);
+        }
+        ESP_LOGW(tag, "event=play_media_failed player=%s http=%d msg=%s", player_id, status, msg);
+        xSemaphoreTake(state_mutex, portMAX_DELAY);
+        copy_str(shared_snapshot.media_toast, msg);
+        ++shared_snapshot.revision;
+        xSemaphoreGive(state_mutex);
     }
 }
 
 /** Toggle a Radio Browser station favorite and immediately refresh the visible radio list. */
-void handle_toggle_radio_fav(const char *media_id, const char *name, const char *media_type) {
+void handle_toggle_radio_fav(const char *media_id, const char *name, const char *media_type, const char *art) {
     if (!active_creds.origin[0] || !active_creds.token[0]) return;
     cJSON *body = cJSON_CreateObject();
     if (!body) return;
@@ -356,6 +397,7 @@ void handle_toggle_radio_fav(const char *media_id, const char *name, const char 
     cJSON_AddStringToObject(body, "media_id", media_id);
     cJSON_AddStringToObject(body, "name", name);
     cJSON_AddStringToObject(body, "media_type", media_type && media_type[0] ? media_type : "music");
+    if (art && art[0]) cJSON_AddStringToObject(body, "art", art);
     char *json = cJSON_PrintUnformatted(body);
     cJSON_Delete(body);
     if (!json) return;
@@ -369,10 +411,47 @@ void handle_toggle_radio_fav(const char *media_id, const char *name, const char 
         return;
     }
     char cur_filt[12]{};
+    char cur_ctry[12]{};
     xSemaphoreTake(state_mutex, portMAX_DELAY);
     copy_str(cur_filt, shared_snapshot.media_catalog_filter[0] ? shared_snapshot.media_catalog_filter : "all");
+    copy_str(cur_ctry, shared_snapshot.media_catalog_country[0] ? shared_snapshot.media_catalog_country : "NL");
     xSemaphoreGive(state_mutex);
-    handle_fetch_media_catalog("radio", cur_filt);
+    handle_fetch_media_catalog("radio", cur_filt, cur_ctry);
+}
+
+/** Fetch at most one queued 80x80 RGB565 cover art thumbnail into the PSRAM ring cache. */
+void fetch_one_pending_art() {
+    if (!art_cache || !active_creds.origin[0] || !active_creds.token[0] || !panel_wifi_is_connected()) return;
+    int slot_idx = -1;
+    char key[16]{};
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    for (size_t i = 0; i < art_slots_max; ++i) {
+        if (art_cache[i].state == ArtState::Queued && art_cache[i].key[0]) {
+            slot_idx = static_cast<int>(i);
+            copy_str(key, art_cache[i].key);
+            break;
+        }
+    }
+    xSemaphoreGive(state_mutex);
+    if (slot_idx < 0) return;
+
+    char route[80];
+    std::snprintf(route, sizeof(route), "/api/home_control_center/media/art?key=%s", key);
+    size_t got = 0;
+    const int status = panel_http_get_binary(active_creds.origin, route, active_creds.token,
+                                             reinterpret_cast<uint8_t *>(http_buffer),
+                                             art_byte_size, got, active_creds.verify_tls);
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    if (std::strcmp(art_cache[slot_idx].key, key) == 0) {
+        if (status == 200 && got == art_byte_size) {
+            std::memcpy(art_cache[slot_idx].pixels, http_buffer, art_byte_size);
+            art_cache[slot_idx].state = ArtState::Ready;
+            ++shared_snapshot.revision;
+        } else {
+            art_cache[slot_idx].state = ArtState::Failed;
+        }
+    }
+    xSemaphoreGive(state_mutex);
 }
 
 /** Scan nearby 2.4 GHz Wi-Fi networks and publish the list to the wizard UI. */
@@ -663,14 +742,14 @@ void worker_task(void *) {
                 next_poll_us = esp_timer_get_time() + poll_interval_us;
                 break;
             case CommandType::FetchMediaCatalog:
-                handle_fetch_media_catalog(cmd.arg1, cmd.arg2);
+                handle_fetch_media_catalog(cmd.arg1, cmd.arg2, cmd.arg3);
                 break;
             case CommandType::PlayMedia:
                 handle_play_media(cmd.arg1, cmd.arg2, cmd.arg3);
                 next_poll_us = esp_timer_get_time() + poll_interval_us;
                 break;
             case CommandType::ToggleRadioFav:
-                handle_toggle_radio_fav(cmd.arg1, cmd.arg2, cmd.arg3);
+                handle_toggle_radio_fav(cmd.arg1, cmd.arg2, cmd.arg3, cmd.arg4);
                 break;
             case CommandType::Refresh:
                 fetch_dashboard(false);
@@ -691,6 +770,8 @@ void worker_task(void *) {
         if (is_ready && esp_timer_get_time() >= next_poll_us) {
             fetch_dashboard(false);
             next_poll_us = esp_timer_get_time() + poll_interval_us;
+        } else if (is_ready && !received) {
+            fetch_one_pending_art();
         }
     }
 }
@@ -713,7 +794,9 @@ bool panel_service_start() {
         heap_caps_calloc(1, sizeof(PanelSnapshot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     http_buffer = static_cast<char *>(
         heap_caps_calloc(1, response_capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!shared_snapshot_ptr || !scratch_snapshot_ptr || !http_buffer) {
+    art_cache = static_cast<ArtSlot *>(
+        heap_caps_calloc(art_slots_max, sizeof(ArtSlot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!shared_snapshot_ptr || !scratch_snapshot_ptr || !http_buffer || !art_cache) {
         ESP_LOGE(tag, "event=psram_alloc_failed");
         return false;
     }
@@ -837,12 +920,13 @@ bool panel_set_energy_period(const char *period) {
     return enqueue(cmd);
 }
 
-bool panel_fetch_media_catalog(const char *source, const char *filter) {
+bool panel_fetch_media_catalog(const char *source, const char *filter, const char *country) {
     if (!source || !filter) return false;
     Command cmd{};
     cmd.type = CommandType::FetchMediaCatalog;
     copy_str(cmd.arg1, source);
     copy_str(cmd.arg2, filter);
+    copy_str(cmd.arg3, country && country[0] ? country : "NL");
     return enqueue(cmd);
 }
 
@@ -856,14 +940,56 @@ bool panel_play_media(const char *player_id, const char *media_id, const char *m
     return enqueue(cmd);
 }
 
-bool panel_toggle_radio_favorite(const char *media_id, const char *name, const char *media_type) {
+bool panel_toggle_radio_favorite(const char *media_id, const char *name, const char *media_type, const char *art) {
     if (!media_id || !media_id[0]) return false;
     Command cmd{};
     cmd.type = CommandType::ToggleRadioFav;
     copy_str(cmd.arg1, media_id);
     copy_str(cmd.arg2, name ? name : media_id);
     copy_str(cmd.arg3, media_type ? media_type : "music");
+    copy_str(cmd.arg4, art ? art : "");
     return enqueue(cmd);
+}
+
+int panel_get_cover_art(const char *art_key, const uint8_t *&pixels_out, uint16_t &width_out, uint16_t &height_out) {
+    pixels_out = nullptr;
+    width_out = 0;
+    height_out = 0;
+    if (!art_cache || !state_mutex || !art_key || !art_key[0]) return -1;
+
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    int empty_idx = -1;
+    int lru_idx = 0;
+    uint32_t lru_min = UINT32_MAX;
+    for (size_t i = 0; i < art_slots_max; ++i) {
+        if (std::strcmp(art_cache[i].key, art_key) == 0 && art_cache[i].state != ArtState::Empty) {
+            art_cache[i].last_used = ++art_use_clock;
+            if (art_cache[i].state == ArtState::Ready) {
+                pixels_out = art_cache[i].pixels;
+                width_out = art_dim;
+                height_out = art_dim;
+                xSemaphoreGive(state_mutex);
+                return static_cast<int>(i);
+            }
+            xSemaphoreGive(state_mutex);
+            return -1;
+        }
+        if (art_cache[i].state == ArtState::Empty && empty_idx < 0) {
+            empty_idx = static_cast<int>(i);
+        }
+        if (art_cache[i].state != ArtState::Queued && art_cache[i].last_used < lru_min) {
+            lru_min = art_cache[i].last_used;
+            lru_idx = static_cast<int>(i);
+        }
+    }
+    const int target = (empty_idx >= 0) ? empty_idx : lru_idx;
+    if (art_cache[target].state != ArtState::Queued) {
+        copy_str(art_cache[target].key, art_key);
+        art_cache[target].state = ArtState::Queued;
+        art_cache[target].last_used = ++art_use_clock;
+    }
+    xSemaphoreGive(state_mutex);
+    return -1;
 }
 
 bool panel_request_refresh() {

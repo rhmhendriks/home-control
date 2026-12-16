@@ -243,12 +243,14 @@ bool panel_parse_dashboard(const char *body, PanelSnapshot &out) {
         if (!entity(node, mp.base)) return false;
         text(mp.title, value(node, "title"));
         text(mp.artist, value(node, "artist"));
+        text(mp.art, value(node, "art"));
         const cJSON *vol = cJSON_GetObjectItemCaseSensitive(node, "volume");
         if (cJSON_IsNumber(vol) && vol->valueint >= 0 && vol->valueint <= 100) {
             mp.volume = static_cast<int8_t>(vol->valueint);
         }
         mp.muted = flag(node, "muted");
         mp.is_default = flag(node, "is_default");
+        mp.spotify_capable = flag(node, "spotify_capable");
         return true;
     };
     out.has_media_player = parse_player(media, out.media_player);
@@ -382,6 +384,8 @@ bool panel_parse_media_catalog(const char *body, PanelSnapshot &out) {
     if (!root) return false;
     text(out.media_catalog_source, value(root.get(), "source"));
     text(out.media_catalog_filter, value(root.get(), "filter"));
+    text(out.media_catalog_country, value(root.get(), "country"));
+    if (!out.media_catalog_country[0]) std::strcpy(out.media_catalog_country, "NL");
     out.media_catalog_ready = flag(root.get(), "ready");
     text(out.media_catalog_message, value(root.get(), "message"));
     out.media_catalog_count = 0;
@@ -399,6 +403,7 @@ bool panel_parse_media_catalog(const char *body, PanelSnapshot &out) {
             text(it.id, id);
             text(it.name, name && *name ? name : id);
             text(it.type, value(node, "type"));
+            text(it.art, value(node, "art"));
             it.favorite = flag(node, "favorite");
         }
     }

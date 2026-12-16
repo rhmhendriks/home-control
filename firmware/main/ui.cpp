@@ -55,7 +55,15 @@ char media_dialog_player_id[129]{};
 char selected_media_player_id[129]{};
 int media_tab;             // 0 = Radio, 1 = Spotify, 2 = Nu spelend
 int radio_filter = 1;      // 0 = Favorieten, 1 = Alles
+int radio_country_idx = 0; // 0=NL, 1=BE, 2=DE, 3=GB, 4=US, 5=FR, 6=POPULAR
 bool media_catalog_requested;
+bool render_scheduled;
+
+constexpr const char *radio_country_codes[7] = {"NL", "BE", "DE", "GB", "US", "FR", "POPULAR"};
+constexpr const char *radio_country_options =
+    "Nederland (NL)\nBelgië (BE)\nDuitsland (DE)\nVK (GB)\nVS (US)\nFrankrijk (FR)\nPopulair";
+
+lv_image_dsc_t art_dsc_pool[12]{};
 
 struct FlowDotAnim {
     lv_obj_t *obj;
@@ -118,8 +126,25 @@ void refresh_code_boxes(bool focused);
 /** Ensure the active Radio Browser or Spotify catalog is loaded for Media / Source popup. */
 void ensure_media_catalog(bool force = false);
 
-/** Rebuild the active page and its orientation-specific navigation. */
-void render();
+/** Rebuild the active page immediately (never call synchronously from an LVGL click callback). */
+void render_now();
+
+/** Coalesced async render callback executed safely after LVGL finishes unwinding input events. */
+void deferred_render_cb(void *) {
+    render_scheduled = false;
+    if (!slider_dragging) {
+        render_now();
+    } else {
+        pending_rerender = true;
+    }
+}
+
+/** Schedule a safe deferred UI rebuild for the next LVGL cycle. */
+void render() {
+    if (render_scheduled) return;
+    render_scheduled = true;
+    lv_async_call(deferred_render_cb, nullptr);
+}
 
 /** Record touch activity for the ambient timeout. */
 void activity(lv_event_t *) { last_touch = lv_tick_get(); }
@@ -642,16 +667,19 @@ const PanelMediaPlayer *find_media_player(const char *id) {
     return nullptr;
 }
 
-/** Ensure Radio Browser or Spotify catalog matches the active media tab & filter. */
+/** Ensure Radio Browser (by country) or Spotify catalog matches the active media tab & filter. */
 void ensure_media_catalog(bool force) {
     const char *src = (media_tab == 1) ? "spotify" : "radio";
     const char *filt = (media_tab == 0 && radio_filter == 0) ? "favorites" : "all";
+    const char *ctry = radio_country_codes[(radio_country_idx >= 0 && radio_country_idx < 7) ? radio_country_idx : 0];
     const bool matches = std::strcmp(snapshot.media_catalog_source, src) == 0 &&
-                         std::strcmp(snapshot.media_catalog_filter, filt) == 0;
+                         std::strcmp(snapshot.media_catalog_filter, filt) == 0 &&
+                         (media_tab == 1 || radio_filter == 0 ||
+                          std::strcmp(snapshot.media_catalog_country, ctry) == 0);
     if (force || (!matches && !snapshot.media_catalog_loading) ||
         (!media_catalog_requested && snapshot.media_catalog_count == 0)) {
         media_catalog_requested = true;
-        panel_fetch_media_catalog(src, filt);
+        panel_fetch_media_catalog(src, filt, ctry);
     }
 }
 
@@ -782,6 +810,18 @@ void select_radio_filter_cb(lv_event_t *event) {
     last_touch = lv_tick_get();
 }
 
+void select_radio_country_cb(lv_event_t *event) {
+    auto *dd = static_cast<lv_obj_t *>(lv_event_get_target(event));
+    const int sel = static_cast<int>(lv_dropdown_get_selected(dd));
+    if (sel >= 0 && sel < 7 && sel != radio_country_idx) {
+        radio_country_idx = sel;
+        radio_filter = 1; // Switch to country list automatically when choosing a country.
+        ensure_media_catalog(true);
+        render();
+    }
+    last_touch = lv_tick_get();
+}
+
 void refresh_media_catalog_cb(lv_event_t *) {
     ensure_media_catalog(true);
     last_touch = lv_tick_get();
@@ -806,9 +846,46 @@ void toggle_radio_fav_cb(lv_event_t *event) {
     const size_t idx = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
     if (idx < snapshot.media_catalog_count && idx < 24) {
         const PanelMediaItem &it = snapshot.media_catalog[idx];
-        panel_toggle_radio_favorite(it.id, it.name, it.type);
+        panel_toggle_radio_favorite(it.id, it.name, it.type, it.art);
     }
     last_touch = lv_tick_get();
+}
+
+/** Render a rounded cover art thumbnail from the PSRAM 80x80 RGB565 cache (or sleek fallback badge). */
+lv_obj_t *render_art_thumb(lv_obj_t *parent, const char *art_key, int box_size, bool spotify_style) {
+    lv_obj_t *frame = lv_obj_create(parent);
+    clear_box(frame);
+    lv_obj_set_size(frame, box_size, box_size);
+    lv_obj_set_style_radius(frame, 10, 0);
+    lv_obj_set_style_clip_corner(frame, true, 0);
+    lv_obj_set_style_bg_color(frame, lv_color_hex(spotify_style ? 0x16291D : 0x22262E), 0);
+    lv_obj_set_style_bg_opa(frame, LV_OPA_COVER, 0);
+    lv_obj_set_clickable(frame, false);
+
+    const uint8_t *pixels = nullptr;
+    uint16_t w = 0, h = 0;
+    const int slot = (art_key && art_key[0]) ? panel_get_cover_art(art_key, pixels, w, h) : -1;
+    if (slot >= 0 && slot < 12 && pixels && w > 0 && h > 0) {
+        lv_image_dsc_t &dsc = art_dsc_pool[slot];
+        dsc = {};
+        dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+        dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+        dsc.header.w = w;
+        dsc.header.h = h;
+        dsc.header.stride = static_cast<uint32_t>(w) * 2u;
+        dsc.data_size = static_cast<uint32_t>(w) * static_cast<uint32_t>(h) * 2u;
+        dsc.data = pixels;
+
+        lv_obj_t *img = lv_image_create(frame);
+        lv_image_set_src(img, &dsc);
+        lv_image_set_scale(img, static_cast<uint32_t>((box_size * 256) / w));
+        lv_obj_center(img);
+        lv_obj_set_clickable(img, false);
+    } else {
+        lv_obj_t *ico = text(frame, LV_SYMBOL_AUDIO, &ui_font_20, spotify_style ? 0x1DB954 : col_accent);
+        lv_obj_center(ico);
+    }
+    return frame;
 }
 
 /** Switch Energy page tabs (Stromen / Apparaten). */
@@ -1529,6 +1606,8 @@ void home(lv_obj_t *body, bool portrait) {
         lv_obj_t *mtop = row(card, LV_PCT(100), LV_SIZE_CONTENT, 12);
         lv_obj_set_flex_align(mtop, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
+        render_art_thumb(mtop, mp.art, 56, false);
+
         lv_obj_t *meta = lv_button_create(mtop);
         clear_box(meta);
         lv_obj_set_flex_grow(meta, 1);
@@ -2076,21 +2155,54 @@ void energy_page(lv_obj_t *body, bool portrait) {
     }
 }
 
-/** Render playable Radio Browser or Spotify catalog list (used on Media page & Audiobron popup). */
+/** Render playable Radio Browser (by country) or Spotify catalog list with cover art thumbnails. */
 void render_media_catalog_list(lv_obj_t *parent, bool in_dialog) {
     const bool is_spotify = (media_tab == 1);
     if (!is_spotify) {
-        lv_obj_t *frow = row(parent, LV_PCT(100), LV_SIZE_CONTENT, 8);
+        lv_obj_t *frow = lv_obj_create(parent);
+        clear_box(frow);
+        lv_obj_set_width(frow, LV_PCT(100));
+        lv_obj_set_height(frow, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(frow, LV_FLEX_FLOW_ROW_WRAP);
         lv_obj_set_flex_align(frow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_row(frow, 8, 0);
+        lv_obj_set_style_pad_column(frow, 8, 0);
+
         lv_obj_t *chips = row(frow, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 8);
         lv_obj_t *b_fav = button(chips, "Favorieten", select_radio_filter_cb, reinterpret_cast<void *>(0), radio_filter == 0);
-        lv_obj_t *b_all = button(chips, "Alles", select_radio_filter_cb, reinterpret_cast<void *>(1), radio_filter == 1);
-        lv_obj_set_width(b_fav, 130);
+        lv_obj_t *b_all = button(chips, "Zenders", select_radio_filter_cb, reinterpret_cast<void *>(1), radio_filter == 1);
+        lv_obj_set_width(b_fav, 122);
         lv_obj_set_height(b_fav, 38);
-        lv_obj_set_width(b_all, 100);
+        lv_obj_set_width(b_all, 108);
         lv_obj_set_height(b_all, 38);
-        lv_obj_t *ref = button(frow, LV_SYMBOL_REFRESH, refresh_media_catalog_cb, nullptr, false);
+
+        lv_obj_t *right_c = row(frow, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 8);
+        lv_obj_t *dd = lv_dropdown_create(right_c);
+        lv_dropdown_set_options(dd, radio_country_options);
+        lv_dropdown_set_selected(dd, static_cast<uint32_t>(radio_country_idx));
+        lv_obj_set_size(dd, 176, 38);
+        lv_obj_set_style_bg_color(dd, lv_color_hex(0x1D2128), 0);
+        lv_obj_set_style_border_color(dd, lv_color_hex(col_card_border), 0);
+        lv_obj_set_style_text_color(dd, lv_color_hex(col_text), 0);
+        lv_obj_set_style_text_font(dd, &ui_font_14, 0);
+        lv_obj_set_style_radius(dd, 10, 0);
+        lv_obj_add_event_cb(dd, select_radio_country_cb, LV_EVENT_VALUE_CHANGED, nullptr);
+
+        lv_obj_t *ref = button(right_c, LV_SYMBOL_REFRESH, refresh_media_catalog_cb, nullptr, false);
         lv_obj_set_size(ref, 42, 38);
+    }
+
+    if (snapshot.media_toast[0]) {
+        lv_obj_t *toast = lv_obj_create(parent);
+        lv_obj_set_width(toast, LV_PCT(100));
+        lv_obj_set_height(toast, LV_SIZE_CONTENT);
+        lv_obj_set_style_bg_color(toast, lv_color_hex(col_warn_bg), 0);
+        lv_obj_set_style_border_width(toast, 0, 0);
+        lv_obj_set_style_radius(toast, 10, 0);
+        lv_obj_set_style_pad_all(toast, 10, 0);
+        lv_obj_t *tl = text(toast, snapshot.media_toast, &ui_font_14, col_warn_text);
+        lv_obj_set_width(tl, LV_PCT(100));
+        lv_label_set_long_mode(tl, LV_LABEL_LONG_WRAP);
     }
 
     if (snapshot.media_catalog_loading) {
@@ -2111,31 +2223,32 @@ void render_media_catalog_list(lv_obj_t *parent, bool in_dialog) {
 
     for (size_t i = 0; i < snapshot.media_catalog_count && i < 24; ++i) {
         const PanelMediaItem &it = snapshot.media_catalog[i];
-        lv_obj_t *item_row = row(list, LV_PCT(100), LV_SIZE_CONTENT, 8);
+        lv_obj_t *item_row = row(list, LV_PCT(100), LV_SIZE_CONTENT, 10);
         style_card(item_row, false);
-        lv_obj_set_style_pad_ver(item_row, 10, 0);
-        lv_obj_set_style_pad_hor(item_row, 12, 0);
+        lv_obj_set_style_pad_ver(item_row, 8, 0);
+        lv_obj_set_style_pad_hor(item_row, 10, 0);
         lv_obj_set_flex_align(item_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
         lv_obj_t *play_btn = lv_button_create(item_row);
         clear_box(play_btn);
         lv_obj_set_flex_grow(play_btn, 1);
-        lv_obj_set_height(play_btn, 36);
+        lv_obj_set_height(play_btn, 48);
         lv_obj_set_flex_flow(play_btn, LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(play_btn, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_set_style_pad_column(play_btn, 10, 0);
         lv_obj_set_style_shadow_width(play_btn, 0, 0);
         lv_obj_add_event_cb(play_btn, play_catalog_item_cb, LV_EVENT_CLICKED, reinterpret_cast<void *>(i));
 
-        text(play_btn, LV_SYMBOL_PLAY, &ui_font_16, is_spotify ? 0x1DB954 : col_accent);
+        render_art_thumb(play_btn, it.art, 44, is_spotify);
         lv_obj_t *nlbl = text(play_btn, it.name, &ui_font_16, col_text);
         lv_obj_set_flex_grow(nlbl, 1);
         lv_label_set_long_mode(nlbl, LV_LABEL_LONG_DOT);
+        text(play_btn, LV_SYMBOL_PLAY, &ui_font_16, is_spotify ? 0x1DB954 : col_accent);
 
         if (!is_spotify) {
             lv_obj_t *star = button(item_row, it.favorite ? "★" : "☆", toggle_radio_fav_cb,
                                     reinterpret_cast<void *>(i), it.favorite);
-            lv_obj_set_size(star, 46, 38);
+            lv_obj_set_size(star, 46, 40);
         }
     }
 }
@@ -2229,9 +2342,14 @@ void render_media_dialog() {
             char nm[128];
             std::snprintf(nm, sizeof(nm), "%s%s", p.base.name, p.is_default ? " (standaard)" : "");
             text(meta, nm, &ui_font_16, col_text);
-            char sb[64];
-            format_state(p.base, sb, sizeof(sb));
-            text(meta, p.title[0] ? p.title : sb, &ui_font_14, is_sel ? col_accent : col_muted);
+            char sb[128], st_buf[48];
+            format_state(p.base, st_buf, sizeof(st_buf));
+            if (p.spotify_capable) {
+                std::snprintf(sb, sizeof(sb), "%s · Spotify Connect", p.title[0] ? p.title : st_buf);
+            } else {
+                std::snprintf(sb, sizeof(sb), "%s", p.title[0] ? p.title : st_buf);
+            }
+            text(meta, sb, &ui_font_14, p.spotify_capable ? 0x1DB954 : (is_sel ? col_accent : col_muted));
             text(card, is_sel ? LV_SYMBOL_OK : LV_SYMBOL_RIGHT, &ui_font_16, is_sel ? col_accent : col_muted);
         }
     } else if (active_media_dialog == MediaDialog::Source) {
@@ -2302,6 +2420,7 @@ void media_page(lv_obj_t *body, bool portrait) {
 
             lv_obj_t *top = row(card, LV_PCT(100), LV_SIZE_CONTENT, 10);
             lv_obj_set_flex_align(top, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            render_art_thumb(top, p.art, 60, p.spotify_capable);
             lv_obj_t *meta = column(top, 0, LV_SIZE_CONTENT, 2);
             lv_obj_set_flex_grow(meta, 1);
             text(meta, p.base.name, &ui_font_14, col_accent);
@@ -2531,6 +2650,8 @@ void ambient(lv_obj_t *body, bool portrait) {
         // Do NOT bubble clicks from the media bar to ambient->Home!
         lv_obj_set_event_bubble(mbar, false);
 
+        render_art_thumb(mbar, am.art, 52, am.spotify_capable);
+
         lv_obj_t *meta_btn = lv_button_create(mbar);
         clear_box(meta_btn);
         lv_obj_set_flex_grow(meta_btn, 1);
@@ -2647,7 +2768,7 @@ void placeholder(lv_obj_t *body) {
     lv_obj_set_width(reset_btn, LV_PCT(100));
 }
 
-void render() {
+void render_now() {
     flow_dot_count = 0;
     lv_obj_clean(root);
     status_label = nullptr;
@@ -2789,7 +2910,7 @@ void ui_init() {
     panel_get_snapshot(snapshot);
     snapshot_valid = true;
     wizard_seen = snapshot.stage != PanelStage::Ready;
-    render();
+    render_now();
     lv_timer_create(ui_timer, 300, nullptr);
     lv_timer_create(flow_anim_timer, 45, nullptr);
 }

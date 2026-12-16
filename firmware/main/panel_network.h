@@ -20,3 +20,7 @@ int panel_http_request(const char *origin, const char *route, const char *payloa
                        const char *token, char *response, size_t capacity,
                        bool verify_tls = false,
                        char *err_detail = nullptr, size_t err_capacity = 0);
+/** Fetch a bounded binary payload (e.g. pre-scaled RGB565 cover art) over HTTP/HTTPS. */
+int panel_http_get_binary(const char *origin, const char *route, const char *token,
+                          uint8_t *out, size_t capacity, size_t &out_len,
+                          bool verify_tls = false);

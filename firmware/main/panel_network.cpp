@@ -314,7 +314,7 @@ int panel_http_request(const char *origin, const char *route, const char *payloa
     config.buffer_size_tx = 2048;
     config.disable_auto_redirect = true;
     config.max_authorization_retries = -1;
-    config.timeout_ms = 8000;
+    config.timeout_ms = 12000;
 
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (!client) {
@@ -373,6 +373,12 @@ int panel_http_request(const char *origin, const char *route, const char *payloa
         status = esp_http_client_get_status_code(client);
         if (status != 200) {
             ESP_LOGW(tag, "event=http_non_200 url=%s status=%d", url, status);
+            // Read short error JSON body (if any) so caller can surface helpful HA messages (e.g. HTTP 400).
+            if (status >= 400 && status < 600) {
+                const int err_read = esp_http_client_read(client, response, capacity - 1);
+                if (err_read > 0) response[err_read] = '\0';
+                else response[0] = '\0';
+            }
             if (status >= 300 && status < 400) {
                 set_err("server stuurt door (3xx); probeer https://");
             } else if (status == 404) {
@@ -415,6 +421,65 @@ int panel_http_request(const char *origin, const char *route, const char *payloa
                      used, static_cast<long long>(declared), read_error ? 1 : 0, complete ? 1 : 0);
             set_err("onvolledig antwoord ontvangen");
         }
+    } while (false);
+
+    esp_http_client_cleanup(client);
+    return status;
+}
+
+int panel_http_get_binary(const char *origin, const char *route, const char *token,
+                          uint8_t *out, size_t capacity, size_t &out_len,
+                          bool verify_tls) {
+    out_len = 0;
+    if (!origin || !route || !out || capacity == 0) return 0;
+
+    const bool is_https = (std::strncmp(origin, "https://", 8) == 0);
+    if (is_https && verify_tls && !network_time()) return 0;
+
+    char url[256];
+    if (std::snprintf(url, sizeof(url), "%s%s", origin, route) >= static_cast<int>(sizeof(url))) return 0;
+
+    esp_http_client_config_t config{};
+    config.url = url;
+    config.method = HTTP_METHOD_GET;
+    if (is_https && verify_tls) {
+        config.crt_bundle_attach = esp_crt_bundle_attach;
+        config.skip_cert_common_name_check = false;
+    } else {
+        config.skip_cert_common_name_check = true;
+    }
+    config.buffer_size = 2048;
+    config.buffer_size_tx = 1024;
+    config.disable_auto_redirect = true;
+    config.timeout_ms = 6000;
+
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (!client) return 0;
+
+    int status = 0;
+    do {
+        if (token && esp_http_client_set_header(client, "X-Home-Control-Token", token) != ESP_OK) break;
+        if (esp_http_client_open(client, 0) != ESP_OK) break;
+        const int64_t declared = esp_http_client_fetch_headers(client);
+        if (declared < 0 && !esp_http_client_is_chunked_response(client)) break;
+        status = esp_http_client_get_status_code(client);
+        if (status != 200) break;
+        if (declared > static_cast<int64_t>(capacity)) {
+            status = 0;
+            break;
+        }
+        size_t used = 0;
+        const int64_t deadline = esp_timer_get_time() + 6000000;
+        while (used < capacity && esp_timer_get_time() < deadline) {
+            const int n = esp_http_client_read(client, reinterpret_cast<char *>(out + used), capacity - used);
+            if (n < 0) {
+                status = 0;
+                break;
+            }
+            if (n == 0) break;
+            used += static_cast<size_t>(n);
+        }
+        if (status == 200) out_len = used;
     } while (false);
 
     esp_http_client_cleanup(client);
