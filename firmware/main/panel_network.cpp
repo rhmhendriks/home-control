@@ -295,7 +295,7 @@ int panel_http_request(const char *origin, const char *route, const char *payloa
         return 0;
     }
 
-    char url[256];
+    char url[384];
     if (std::snprintf(url, sizeof(url), "%s%s", origin, route) >= static_cast<int>(sizeof(url))) {
         set_err("URL te lang");
         return 0;

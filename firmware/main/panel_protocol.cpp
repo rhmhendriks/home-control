@@ -386,6 +386,13 @@ bool panel_parse_media_catalog(const char *body, PanelSnapshot &out) {
     text(out.media_catalog_filter, value(root.get(), "filter"));
     text(out.media_catalog_country, value(root.get(), "country"));
     if (!out.media_catalog_country[0]) std::strcpy(out.media_catalog_country, "NL");
+    text(out.media_catalog_query, value(root.get(), "query"));
+    const cJSON *pg = cJSON_GetObjectItemCaseSensitive(root.get(), "page");
+    const cJSON *tp = cJSON_GetObjectItemCaseSensitive(root.get(), "total_pages");
+    const cJSON *ti = cJSON_GetObjectItemCaseSensitive(root.get(), "total_items");
+    out.media_catalog_page = (cJSON_IsNumber(pg) && pg->valueint >= 1) ? static_cast<uint16_t>(pg->valueint) : 1;
+    out.media_catalog_total_pages = (cJSON_IsNumber(tp) && tp->valueint >= 1) ? static_cast<uint16_t>(tp->valueint) : 1;
+    out.media_catalog_total_items = (cJSON_IsNumber(ti) && ti->valueint >= 0) ? static_cast<uint16_t>(ti->valueint) : 0;
     out.media_catalog_ready = flag(root.get(), "ready");
     text(out.media_catalog_message, value(root.get(), "message"));
     out.media_catalog_count = 0;

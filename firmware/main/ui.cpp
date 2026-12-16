@@ -54,13 +54,15 @@ MediaDialog active_media_dialog = MediaDialog::None;
 char media_dialog_player_id[129]{};
 char selected_media_player_id[129]{};
 int media_tab;             // 0 = Radio, 1 = Spotify, 2 = Nu spelend
-int radio_filter = 1;      // 0 = Favorieten, 1 = Alles
+int radio_filter = 0;      // 0 = Favorieten (tiles), 1 = Zenders (all country stations)
 int radio_country_idx = 0; // 0=NL, 1=BE, 2=DE, 3=GB, 4=US, 5=FR, 6=POPULAR
-int media_page_idx = 0;    // 0-based page index (10 items per page)
+int media_page_num = 1;    // 1-based server-side API page
+char media_search_buf[65]{};
+bool media_search_kb_open;
+lv_obj_t *media_search_field;
 bool media_catalog_requested;
 bool render_scheduled;
 
-constexpr size_t media_page_size = 10;
 constexpr const char *radio_country_codes[7] = {"NL", "BE", "DE", "GB", "US", "FR", "POPULAR"};
 constexpr const char *radio_country_options =
     "Nederland (NL)\nBelgië (BE)\nDuitsland (DE)\nVK (GB)\nVS (US)\nFrankrijk (FR)\nPopulair";
@@ -157,6 +159,7 @@ void select_page(lv_event_t *event) {
     reset_confirm = false;
     dialog_light_id[0] = '\0';
     active_media_dialog = MediaDialog::None;
+    media_search_kb_open = false;
     current = static_cast<Page>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
     if (current == Page::Media) ensure_media_catalog(false);
     ESP_LOGI("ui", "event=navigate page=%s", page_title(current));
@@ -669,19 +672,22 @@ const PanelMediaPlayer *find_media_player(const char *id) {
     return nullptr;
 }
 
-/** Ensure Radio Browser (by country) or Spotify catalog matches the active media tab & filter. */
+/** Ensure Radio Browser (by country/page/query) or Spotify catalog matches the active view. */
 void ensure_media_catalog(bool force) {
     const char *src = (media_tab == 1) ? "spotify" : "radio";
     const char *filt = (media_tab == 0 && radio_filter == 0) ? "favorites" : "all";
     const char *ctry = radio_country_codes[(radio_country_idx >= 0 && radio_country_idx < 7) ? radio_country_idx : 0];
+    const int req_page = media_page_num >= 1 ? media_page_num : 1;
     const bool matches = std::strcmp(snapshot.media_catalog_source, src) == 0 &&
                          std::strcmp(snapshot.media_catalog_filter, filt) == 0 &&
+                         std::strcmp(snapshot.media_catalog_query, media_search_buf) == 0 &&
+                         static_cast<int>(snapshot.media_catalog_page) == req_page &&
                          (media_tab == 1 || radio_filter == 0 ||
                           std::strcmp(snapshot.media_catalog_country, ctry) == 0);
     if (force || (!matches && !snapshot.media_catalog_loading) ||
         (!media_catalog_requested && snapshot.media_catalog_count == 0)) {
         media_catalog_requested = true;
-        panel_fetch_media_catalog(src, filt, ctry);
+        panel_fetch_media_catalog(src, filt, ctry, req_page, media_search_buf);
     }
 }
 
@@ -800,7 +806,9 @@ void select_cast_player_cb(lv_event_t *event) {
 
 void select_media_tab_cb(lv_event_t *event) {
     media_tab = static_cast<int>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
-    media_page_idx = 0;
+    media_page_num = 1;
+    media_search_buf[0] = '\0';
+    media_search_kb_open = false;
     if (media_tab == 0 || media_tab == 1) ensure_media_catalog(true);
     render();
     last_touch = lv_tick_get();
@@ -808,7 +816,9 @@ void select_media_tab_cb(lv_event_t *event) {
 
 void select_radio_filter_cb(lv_event_t *event) {
     radio_filter = static_cast<int>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
-    media_page_idx = 0;
+    media_page_num = 1;
+    media_search_kb_open = false;
+    if (radio_filter == 0) media_search_buf[0] = '\0';
     ensure_media_catalog(true);
     render();
     last_touch = lv_tick_get();
@@ -820,7 +830,8 @@ void select_radio_country_cb(lv_event_t *event) {
     if (sel >= 0 && sel < 7 && sel != radio_country_idx) {
         radio_country_idx = sel;
         radio_filter = 1; // Switch to country list automatically when choosing a country.
-        media_page_idx = 0;
+        media_page_num = 1;
+        media_search_kb_open = false;
         ensure_media_catalog(true);
         render();
     }
@@ -829,16 +840,60 @@ void select_radio_country_cb(lv_event_t *event) {
 
 void step_media_page_cb(lv_event_t *event) {
     const int delta = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(event)));
-    const int total_pages = snapshot.media_catalog_count > 0
-                                ? static_cast<int>((snapshot.media_catalog_count + media_page_size - 1) / media_page_size)
+    const int total_pages = snapshot.media_catalog_total_pages >= 1
+                                ? static_cast<int>(snapshot.media_catalog_total_pages)
                                 : 1;
-    int next = media_page_idx + delta;
-    if (next < 0) next = 0;
-    if (next >= total_pages) next = total_pages - 1;
-    if (next != media_page_idx) {
-        media_page_idx = next;
+    int next = media_page_num + delta;
+    if (next < 1) next = 1;
+    if (next > total_pages) next = total_pages;
+    if (next != media_page_num) {
+        media_page_num = next;
+        media_search_kb_open = false;
+        ensure_media_catalog(true);
         render();
     }
+    last_touch = lv_tick_get();
+}
+
+void focus_media_search_cb(lv_event_t *) {
+    if (!media_search_kb_open) {
+        media_search_kb_open = true;
+        render();
+    }
+    last_touch = lv_tick_get();
+}
+
+void media_search_changed_cb(lv_event_t *event) {
+    auto *ta = static_cast<lv_obj_t *>(lv_event_get_target(event));
+    const char *txt = lv_textarea_get_text(ta);
+    std::snprintf(media_search_buf, sizeof(media_search_buf), "%s", txt ? txt : "");
+    last_touch = lv_tick_get();
+}
+
+void submit_media_search_cb(lv_event_t *) {
+    if (media_search_field) {
+        const char *txt = lv_textarea_get_text(media_search_field);
+        std::snprintf(media_search_buf, sizeof(media_search_buf), "%s", txt ? txt : "");
+    }
+    media_search_kb_open = false;
+    media_page_num = 1;
+    ensure_media_catalog(true);
+    render();
+    last_touch = lv_tick_get();
+}
+
+void clear_media_search_cb(lv_event_t *) {
+    media_search_buf[0] = '\0';
+    media_search_kb_open = false;
+    media_page_num = 1;
+    ensure_media_catalog(true);
+    render();
+    last_touch = lv_tick_get();
+}
+
+void close_media_kb_cb(lv_event_t *) {
+    media_search_kb_open = false;
+    render();
     last_touch = lv_tick_get();
 }
 
@@ -2175,9 +2230,11 @@ void energy_page(lv_obj_t *body, bool portrait) {
     }
 }
 
-/** Render playable Radio Browser (by country) or Spotify catalog list with cover art thumbnails. */
-void render_media_catalog_list(lv_obj_t *parent, bool in_dialog) {
+/** Render paginated Radio Browser (tiles for favorites, logo-free searchable list for country) or Spotify. */
+void render_media_catalog_list(lv_obj_t *parent, bool in_dialog, bool portrait) {
     const bool is_spotify = (media_tab == 1);
+    const bool is_radio_favs = (!is_spotify && radio_filter == 0);
+
     if (!is_spotify) {
         lv_obj_t *frow = lv_obj_create(parent);
         clear_box(frow);
@@ -2212,6 +2269,25 @@ void render_media_catalog_list(lv_obj_t *parent, bool in_dialog) {
         lv_obj_set_size(ref, 42, 38);
     }
 
+    // Search bar for full Radio Browser station list & Spotify playlists.
+    if (!is_radio_favs && !in_dialog) {
+        lv_obj_t *srow = row(parent, LV_PCT(100), LV_SIZE_CONTENT, 8);
+        lv_obj_set_flex_align(srow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        media_search_field = input_field(
+            srow,
+            is_spotify ? "Zoek Spotify-afspeellijst..." : "Zoek zender (bijv. Qmusic, NPO, 538)...",
+            media_search_buf, false, focus_media_search_cb);
+        lv_obj_set_flex_grow(media_search_field, 1);
+        lv_obj_add_event_cb(media_search_field, media_search_changed_cb, LV_EVENT_VALUE_CHANGED, nullptr);
+
+        lv_obj_t *go = button(srow, "Zoek", submit_media_search_cb, nullptr, true);
+        lv_obj_set_size(go, 88, 46);
+        if (media_search_buf[0]) {
+            lv_obj_t *clr = button(srow, LV_SYMBOL_CLOSE, clear_media_search_cb, nullptr, false);
+            lv_obj_set_size(clr, 46, 46);
+        }
+    }
+
     if (snapshot.media_toast[0]) {
         lv_obj_t *toast = lv_obj_create(parent);
         lv_obj_set_width(toast, LV_PCT(100));
@@ -2238,59 +2314,100 @@ void render_media_catalog_list(lv_obj_t *parent, bool in_dialog) {
         lv_label_set_long_mode(mlbl, LV_LABEL_LONG_WRAP);
     }
 
-    lv_obj_t *list = column(parent, LV_PCT(100), in_dialog ? 300 : LV_SIZE_CONTENT, 8);
-    if (in_dialog) lv_obj_set_scrollable(list, true);
+    const size_t count = snapshot.media_catalog_count < 24 ? snapshot.media_catalog_count : 24;
 
-    const size_t total = snapshot.media_catalog_count < 24 ? snapshot.media_catalog_count : 24;
-    const size_t total_pages = total > 0 ? (total + media_page_size - 1) / media_page_size : 1;
-    if (media_page_idx >= static_cast<int>(total_pages)) media_page_idx = static_cast<int>(total_pages) - 1;
-    if (media_page_idx < 0) media_page_idx = 0;
-    const size_t start = static_cast<size_t>(media_page_idx) * media_page_size;
-    const size_t end = (start + media_page_size < total) ? (start + media_page_size) : total;
+    if (is_radio_favs) {
+        // Radio Favorites: sleek tile grid WITH station logos!
+        lv_obj_t *grid = lv_obj_create(parent);
+        clear_box(grid);
+        lv_obj_set_width(grid, LV_PCT(100));
+        lv_obj_set_height(grid, in_dialog ? 300 : LV_SIZE_CONTENT);
+        if (in_dialog) lv_obj_set_scrollable(grid, true);
+        lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
+        lv_obj_set_style_pad_row(grid, 10, 0);
+        lv_obj_set_style_pad_column(grid, 10, 0);
 
-    for (size_t i = start; i < end; ++i) {
-        const PanelMediaItem &it = snapshot.media_catalog[i];
-        lv_obj_t *item_row = row(list, LV_PCT(100), LV_SIZE_CONTENT, 10);
-        style_card(item_row, false);
-        lv_obj_set_style_pad_ver(item_row, 8, 0);
-        lv_obj_set_style_pad_hor(item_row, 10, 0);
-        lv_obj_set_flex_align(item_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        const int tile_pct = (in_dialog || portrait) ? 48 : 31;
+        for (size_t i = 0; i < count; ++i) {
+            const PanelMediaItem &it = snapshot.media_catalog[i];
+            lv_obj_t *tile = lv_button_create(grid);
+            lv_obj_set_size(tile, LV_PCT(tile_pct), 148);
+            style_card(tile, false);
+            lv_obj_set_style_pad_all(tile, 12, 0);
+            lv_obj_set_style_shadow_width(tile, 0, 0);
+            lv_obj_set_flex_flow(tile, LV_FLEX_FLOW_COLUMN);
+            lv_obj_set_flex_align(tile, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_set_style_pad_row(tile, 8, 0);
+            lv_obj_add_event_cb(tile, play_catalog_item_cb, LV_EVENT_CLICKED, reinterpret_cast<void *>(i));
 
-        lv_obj_t *play_btn = lv_button_create(item_row);
-        clear_box(play_btn);
-        lv_obj_set_flex_grow(play_btn, 1);
-        lv_obj_set_height(play_btn, 48);
-        lv_obj_set_flex_flow(play_btn, LV_FLEX_FLOW_ROW);
-        lv_obj_set_flex_align(play_btn, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_column(play_btn, 10, 0);
-        lv_obj_set_style_shadow_width(play_btn, 0, 0);
-        lv_obj_add_event_cb(play_btn, play_catalog_item_cb, LV_EVENT_CLICKED, reinterpret_cast<void *>(i));
+            render_art_thumb(tile, it.art, 68, false);
+            lv_obj_t *nlbl = text(tile, it.name, &ui_font_16, col_text);
+            lv_obj_set_width(nlbl, LV_PCT(100));
+            lv_obj_set_style_text_align(nlbl, LV_TEXT_ALIGN_CENTER, 0);
+            lv_label_set_long_mode(nlbl, LV_LABEL_LONG_DOT);
 
-        render_art_thumb(play_btn, it.art, 44, is_spotify);
-        lv_obj_t *nlbl = text(play_btn, it.name, &ui_font_16, col_text);
-        lv_obj_set_flex_grow(nlbl, 1);
-        lv_label_set_long_mode(nlbl, LV_LABEL_LONG_DOT);
-        text(play_btn, LV_SYMBOL_PLAY, &ui_font_16, is_spotify ? 0x1DB954 : col_accent);
+            lv_obj_t *star = button(tile, "★", toggle_radio_fav_cb, reinterpret_cast<void *>(i), true);
+            lv_obj_set_floating(star, true);
+            lv_obj_set_size(star, 36, 34);
+            lv_obj_align(star, LV_ALIGN_TOP_RIGHT, 0, 0);
+        }
+    } else {
+        // Full Radio Browser country list (logo-free) OR Spotify playlists (with cover art).
+        lv_obj_t *list = column(parent, LV_PCT(100), in_dialog ? 300 : LV_SIZE_CONTENT, 8);
+        if (in_dialog) lv_obj_set_scrollable(list, true);
 
-        if (!is_spotify) {
-            lv_obj_t *star = button(item_row, it.favorite ? "★" : "☆", toggle_radio_fav_cb,
-                                    reinterpret_cast<void *>(i), it.favorite);
-            lv_obj_set_size(star, 46, 40);
+        for (size_t i = 0; i < count; ++i) {
+            const PanelMediaItem &it = snapshot.media_catalog[i];
+            lv_obj_t *item_row = row(list, LV_PCT(100), LV_SIZE_CONTENT, 10);
+            style_card(item_row, false);
+            lv_obj_set_style_pad_ver(item_row, is_spotify ? 8 : 6, 0);
+            lv_obj_set_style_pad_hor(item_row, 12, 0);
+            lv_obj_set_flex_align(item_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+            lv_obj_t *play_btn = lv_button_create(item_row);
+            clear_box(play_btn);
+            lv_obj_set_flex_grow(play_btn, 1);
+            lv_obj_set_height(play_btn, is_spotify ? 48 : 42);
+            lv_obj_set_flex_flow(play_btn, LV_FLEX_FLOW_ROW);
+            lv_obj_set_flex_align(play_btn, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_set_style_pad_column(play_btn, 10, 0);
+            lv_obj_set_style_shadow_width(play_btn, 0, 0);
+            lv_obj_add_event_cb(play_btn, play_catalog_item_cb, LV_EVENT_CLICKED, reinterpret_cast<void *>(i));
+
+            if (is_spotify) {
+                render_art_thumb(play_btn, it.art, 44, true);
+            } else {
+                text(play_btn, LV_SYMBOL_PLAY, &ui_font_16, col_accent);
+            }
+            lv_obj_t *nlbl = text(play_btn, it.name, &ui_font_16, col_text);
+            lv_obj_set_flex_grow(nlbl, 1);
+            lv_label_set_long_mode(nlbl, LV_LABEL_LONG_DOT);
+            if (is_spotify) {
+                text(play_btn, LV_SYMBOL_PLAY, &ui_font_16, 0x1DB954);
+            }
+
+            if (!is_spotify) {
+                lv_obj_t *star = button(item_row, it.favorite ? "★" : "☆", toggle_radio_fav_cb,
+                                        reinterpret_cast<void *>(i), it.favorite);
+                lv_obj_set_size(star, 46, 38);
+            }
         }
     }
 
-    if (total_pages > 1) {
+    // Server-side pagination footer
+    const int cur_p = snapshot.media_catalog_page >= 1 ? static_cast<int>(snapshot.media_catalog_page) : 1;
+    const int tot_p = snapshot.media_catalog_total_pages >= 1 ? static_cast<int>(snapshot.media_catalog_total_pages) : 1;
+    if (tot_p > 1) {
         lv_obj_t *pager = row(parent, LV_PCT(100), LV_SIZE_CONTENT, 12);
         lv_obj_set_flex_align(pager, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_t *prev = button(pager, LV_SYMBOL_LEFT " Vorige", step_media_page_cb,
-                                reinterpret_cast<void *>(static_cast<intptr_t>(-1)), media_page_idx > 0);
+                                reinterpret_cast<void *>(static_cast<intptr_t>(-1)), cur_p > 1);
         lv_obj_set_size(prev, 136, 42);
-        char pbuf[32];
-        std::snprintf(pbuf, sizeof(pbuf), "Pagina %d / %zu", media_page_idx + 1, total_pages);
+        char pbuf[40];
+        std::snprintf(pbuf, sizeof(pbuf), "Pagina %d / %d", cur_p, tot_p);
         text(pager, pbuf, &ui_font_16, col_muted);
         lv_obj_t *next = button(pager, "Volgende " LV_SYMBOL_RIGHT, step_media_page_cb,
-                                reinterpret_cast<void *>(static_cast<intptr_t>(1)),
-                                media_page_idx + 1 < static_cast<int>(total_pages));
+                                reinterpret_cast<void *>(static_cast<intptr_t>(1)), cur_p < tot_p);
         lv_obj_set_size(next, 146, 42);
     }
 }
@@ -2404,17 +2521,18 @@ void render_media_dialog() {
         lv_obj_t *ts = button(stabs, "Spotify", select_media_tab_cb, reinterpret_cast<void *>(1), media_tab == 1);
         lv_obj_set_flex_grow(tr, 1);
         lv_obj_set_flex_grow(ts, 1);
-        render_media_catalog_list(dlg, true);
+        render_media_catalog_list(dlg, true, true);
     }
 
     lv_obj_t *done = button(dlg, "Gereed", close_media_dialog_cb, nullptr, true);
     lv_obj_set_width(done, LV_PCT(100));
 }
 
-/** Render the Media page (speaker selector, Radio Browser Favorieten/Alles, Spotify, Nu spelend). */
+/** Render the Media page (speaker selector, Radio Browser Favorieten tiles / Zenders + search, Spotify, Nu spelend). */
 void media_page(lv_obj_t *body, bool portrait) {
-    (void)portrait;
-    lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100), 14);
+    lv_obj_t *outer = column(body, LV_PCT(100), LV_PCT(100), 0);
+    lv_obj_t *content = column(outer, LV_PCT(100), 0, 14);
+    lv_obj_set_flex_grow(content, 1);
     lv_obj_set_style_pad_all(content, 24, 0);
     lv_obj_set_scrollable(content, true);
 
@@ -2447,7 +2565,16 @@ void media_page(lv_obj_t *body, bool portrait) {
     lv_obj_set_flex_grow(t_now, 1);
 
     if (media_tab == 0 || media_tab == 1) {
-        render_media_catalog_list(content, false);
+        render_media_catalog_list(content, false, portrait);
+        if (media_search_kb_open && media_search_field) {
+            keyboard = lv_keyboard_create(outer);
+            lv_obj_set_size(keyboard, LV_PCT(100), portrait ? 300 : 230);
+            lv_obj_set_style_bg_color(keyboard, lv_color_hex(0x16181D), 0);
+            lv_obj_set_style_text_font(keyboard, &ui_font_20, LV_PART_ITEMS);
+            lv_keyboard_set_textarea(keyboard, media_search_field);
+            lv_obj_add_event_cb(keyboard, submit_media_search_cb, LV_EVENT_READY, nullptr);
+            lv_obj_add_event_cb(keyboard, close_media_kb_cb, LV_EVENT_CANCEL, nullptr);
+        }
     } else {
         size_t active_cnt = 0;
         for (size_t i = 0; i < snapshot.media_player_count && i < 16; ++i) {
@@ -2823,6 +2950,7 @@ void render_now() {
     }
     wifi_list = nullptr;
     keyboard = nullptr;
+    media_search_field = nullptr;
 
     if (snapshot_valid && snapshot.stage != PanelStage::Ready) {
         wizard();
@@ -2909,7 +3037,7 @@ void ui_timer(lv_timer_t *) {
             current == Page::Energy || current == Page::Media || current == Page::More))));
 
     if (needs_render) {
-        if (slider_dragging) {
+        if (slider_dragging || media_search_kb_open) {
             pending_rerender = true;
         } else {
             pending_rerender = false;
@@ -2922,7 +3050,7 @@ void ui_timer(lv_timer_t *) {
 
     if (snapshot.stage != PanelStage::Ready) return;
     if (current != Page::Ambient && !dialog_light_id[0] &&
-        active_media_dialog == MediaDialog::None &&
+        active_media_dialog == MediaDialog::None && !media_search_kb_open &&
         idle_expired(lv_tick_get(), last_touch, idle_ms)) {
         current = Page::Ambient;
         if (energy_period_idx > 1) {

@@ -107,13 +107,17 @@ int main() {
     assert(snap.media_player_count == 2 && snap.media_players[1].muted);
     assert(snap.spotify_ready);
 
-    // Media catalog parsing (Radio Browser / Spotify) with country & cover art keys.
+    // Media catalog parsing (Radio Browser / Spotify) with country, pagination, search & cover art keys.
     const char *cat_json = R"JSON({
         "source": "radio",
         "filter": "all",
         "country": "NL",
+        "query": "npo",
+        "page": 2,
+        "total_pages": 5,
+        "total_items": 48,
         "ready": true,
-        "message": "Radio Browser (NL)",
+        "message": "Radio Browser (NL) · 48 resultaten voor 'npo'",
         "items": [
             {"id":"media-source://radio_browser/1","name":"NPO Radio 2","type":"audio/mpeg","art":"a1b2c3d4e5f6","favorite":true},
             {"id":"media-source://radio_browser/2","name":"Qmusic","type":"audio/mpeg","favorite":false}
@@ -122,6 +126,8 @@ int main() {
     assert(panel_parse_media_catalog(cat_json, snap));
     assert(std::strcmp(snap.media_catalog_source, "radio") == 0);
     assert(std::strcmp(snap.media_catalog_country, "NL") == 0);
+    assert(std::strcmp(snap.media_catalog_query, "npo") == 0);
+    assert(snap.media_catalog_page == 2 && snap.media_catalog_total_pages == 5 && snap.media_catalog_total_items == 48);
     assert(snap.media_catalog_ready && snap.media_catalog_count == 2);
     assert(std::strcmp(snap.media_catalog[0].art, "a1b2c3d4e5f6") == 0);
     assert(snap.media_catalog[0].favorite && !snap.media_catalog[1].favorite);

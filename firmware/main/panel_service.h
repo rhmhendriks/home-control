@@ -138,6 +138,10 @@ struct PanelSnapshot {
     char media_catalog_source[12];
     char media_catalog_filter[12];
     char media_catalog_country[12];
+    char media_catalog_query[65];
+    uint16_t media_catalog_page;
+    uint16_t media_catalog_total_pages;
+    uint16_t media_catalog_total_items;
     bool media_catalog_loading;
     bool media_catalog_ready;
     char media_catalog_message[129];
@@ -174,8 +178,9 @@ bool panel_trigger_rgb(const char *entity_id, uint8_t r, uint8_t g, uint8_t b);
 bool panel_set_rotation(int degrees);
 /** Switch the active Home Assistant Energy period ("day", "week", "month", "year") and refresh. */
 bool panel_set_energy_period(const char *period);
-/** Load Radio Browser (by country) or Spotify items into snapshot.media_catalog asynchronously. */
-bool panel_fetch_media_catalog(const char *source, const char *filter, const char *country = "NL");
+/** Load paginated Radio Browser (by country/query) or Spotify items into snapshot.media_catalog. */
+bool panel_fetch_media_catalog(const char *source, const char *filter, const char *country = "NL",
+                               int page = 1, const char *query = "");
 /** Start playback of a Radio Browser or Spotify item on the chosen media_player. */
 bool panel_play_media(const char *player_id, const char *media_id, const char *media_type);
 /** Toggle a Radio Browser station's favorite flag in Home Assistant. */
