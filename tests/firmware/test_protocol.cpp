@@ -43,7 +43,17 @@ int main() {
     const char *dash_json = R"({
         "name": "Woonkamer paneel",
         "area": "Woonkamer",
-        "media_player": {"id":"media_player.nest","name":"Nest Mini","state":"playing","unit":null,"title":"NPO Radio 2","artist":"Live","volume":45},
+        "media_player": {"id":"media_player.nest","name":"Nest Mini","state":"playing","unit":null,"title":"NPO Radio 2","artist":"Live","volume":45,"muted":false,"is_default":true},
+        "media": {
+            "default_player": "media_player.nest",
+            "active_player": {"id":"media_player.nest","name":"Nest Mini","state":"playing","unit":null,"title":"NPO Radio 2","artist":"Live","volume":45,"muted":false,"is_default":true},
+            "players": [
+                {"id":"media_player.nest","name":"Nest Mini","state":"playing","unit":null,"title":"NPO Radio 2","artist":"Live","volume":45,"muted":false,"is_default":true},
+                {"id":"media_player.soundbar","name":"Soundbar","state":"idle","unit":null,"volume":30,"muted":true,"is_default":false}
+            ],
+            "spotify_ready": true,
+            "spotify_message": "Verbonden"
+        },
         "widgets": [{"id":"sensor.temp","name":"Temperatuur","state":"21.4","unit":"C"}],
         "scenes": [{"id":"scene.filmavond","name":"Filmavond","state":"ready","unit":null}],
         "lights": [{"id":"light.plafond","name":"Plafondlamp","state":"on","unit":null,"can_dim":true,"can_ct":true,"can_color":true,"brightness":75,"kelvin":3000,"min_kelvin":2000,"max_kelvin":6500,"rgb":[255,180,110],"color_active":false}],
@@ -93,5 +103,24 @@ int main() {
     assert(snap.energy.flow.has_low_carbon_kwh && snap.energy.flow.low_carbon_kwh > 7.6f);
     assert(snap.energy.flow.has_home_kwh && snap.energy.flow.home_kwh > 13.5f);
     assert(snap.energy.flow.has_water_m3 && snap.energy.flow.water_m3 > 0.34f);
+    assert(snap.has_active_media && std::strcmp(snap.active_media.base.id, "media_player.nest") == 0);
+    assert(snap.media_player_count == 2 && snap.media_players[1].muted);
+    assert(snap.spotify_ready);
+
+    // Media catalog parsing (Radio Browser / Spotify).
+    const char *cat_json = R"JSON({
+        "source": "radio",
+        "filter": "all",
+        "ready": true,
+        "message": "Radio Browser (NL)",
+        "items": [
+            {"id":"media-source://radio_browser/1","name":"NPO Radio 2","type":"audio/mpeg","favorite":true},
+            {"id":"media-source://radio_browser/2","name":"Qmusic","type":"audio/mpeg","favorite":false}
+        ]
+    })JSON";
+    assert(panel_parse_media_catalog(cat_json, snap));
+    assert(std::strcmp(snap.media_catalog_source, "radio") == 0);
+    assert(snap.media_catalog_ready && snap.media_catalog_count == 2);
+    assert(snap.media_catalog[0].favorite && !snap.media_catalog[1].favorite);
     return 0;
 }

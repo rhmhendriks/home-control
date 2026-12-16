@@ -237,15 +237,43 @@ bool panel_parse_dashboard(const char *body, PanelSnapshot &out) {
     text(out.area, area);
 
     const cJSON *media = cJSON_GetObjectItemCaseSensitive(root.get(), "media_player");
-    out.media_player = {};
-    out.media_player.volume = -1;
-    out.has_media_player = entity(media, out.media_player.base);
-    if (out.has_media_player) {
-        text(out.media_player.title, value(media, "title"));
-        text(out.media_player.artist, value(media, "artist"));
-        const cJSON *vol = cJSON_GetObjectItemCaseSensitive(media, "volume");
+    auto parse_player = [](const cJSON *node, PanelMediaPlayer &mp) -> bool {
+        mp = {};
+        mp.volume = -1;
+        if (!entity(node, mp.base)) return false;
+        text(mp.title, value(node, "title"));
+        text(mp.artist, value(node, "artist"));
+        const cJSON *vol = cJSON_GetObjectItemCaseSensitive(node, "volume");
         if (cJSON_IsNumber(vol) && vol->valueint >= 0 && vol->valueint <= 100) {
-            out.media_player.volume = static_cast<int8_t>(vol->valueint);
+            mp.volume = static_cast<int8_t>(vol->valueint);
+        }
+        mp.muted = flag(node, "muted");
+        mp.is_default = flag(node, "is_default");
+        return true;
+    };
+    out.has_media_player = parse_player(media, out.media_player);
+
+    out.has_active_media = false;
+    out.active_media = {};
+    out.active_media.volume = -1;
+    out.media_player_count = 0;
+    out.spotify_ready = false;
+    out.spotify_message[0] = '\0';
+    const cJSON *media_obj = cJSON_GetObjectItemCaseSensitive(root.get(), "media");
+    if (cJSON_IsObject(media_obj)) {
+        out.spotify_ready = flag(media_obj, "spotify_ready");
+        text(out.spotify_message, value(media_obj, "spotify_message"));
+        const cJSON *act = cJSON_GetObjectItemCaseSensitive(media_obj, "active_player");
+        out.has_active_media = parse_player(act, out.active_media);
+        const cJSON *plist = cJSON_GetObjectItemCaseSensitive(media_obj, "players");
+        if (cJSON_IsArray(plist)) {
+            const cJSON *node = nullptr;
+            cJSON_ArrayForEach(node, plist) {
+                if (out.media_player_count == 16) break;
+                if (parse_player(node, out.media_players[out.media_player_count])) {
+                    ++out.media_player_count;
+                }
+            }
         }
     }
 
@@ -310,7 +338,7 @@ bool panel_parse_dashboard(const char *body, PanelSnapshot &out) {
         if (cJSON_IsArray(devices)) {
             const cJSON *node = nullptr;
             cJSON_ArrayForEach(node, devices) {
-                if (out.energy.device_count == 8) break;
+                if (out.energy.device_count == 20) break;
                 const size_t idx = out.energy.device_count;
                 if (entity(node, out.energy.devices[idx])) {
                     out.energy.device_favorite[idx] = flag(node, "favorite");
@@ -344,6 +372,34 @@ bool panel_parse_dashboard(const char *body, PanelSnapshot &out) {
             read_num("cost_eur", out.energy.flow.has_cost_eur, out.energy.flow.cost_eur);
             read_num("gas_m3", out.energy.flow.has_gas_m3, out.energy.flow.gas_m3);
             read_num("water_m3", out.energy.flow.has_water_m3, out.energy.flow.water_m3);
+        }
+    }
+    return true;
+}
+
+bool panel_parse_media_catalog(const char *body, PanelSnapshot &out) {
+    const Json root = parse(body);
+    if (!root) return false;
+    text(out.media_catalog_source, value(root.get(), "source"));
+    text(out.media_catalog_filter, value(root.get(), "filter"));
+    out.media_catalog_ready = flag(root.get(), "ready");
+    text(out.media_catalog_message, value(root.get(), "message"));
+    out.media_catalog_count = 0;
+    const cJSON *items = cJSON_GetObjectItemCaseSensitive(root.get(), "items");
+    if (cJSON_IsArray(items)) {
+        const cJSON *node = nullptr;
+        cJSON_ArrayForEach(node, items) {
+            if (out.media_catalog_count == 24) break;
+            if (!cJSON_IsObject(node)) continue;
+            const char *id = value(node, "id");
+            const char *name = value(node, "name");
+            if (!id || !*id) continue;
+            PanelMediaItem &it = out.media_catalog[out.media_catalog_count++];
+            it = {};
+            text(it.id, id);
+            text(it.name, name && *name ? name : id);
+            text(it.type, value(node, "type"));
+            it.favorite = flag(node, "favorite");
         }
     }
     return true;

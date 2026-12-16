@@ -19,7 +19,7 @@
 namespace {
 const char *tag = "panel_svc";
 constexpr int64_t poll_interval_us = 5000000;
-constexpr size_t response_capacity = 16384;
+constexpr size_t response_capacity = 32768;
 
 enum class CommandType : uint8_t {
     ScanWifi,
@@ -31,6 +31,9 @@ enum class CommandType : uint8_t {
     ActionRgb,
     SetRotation,
     SetEnergyPeriod,
+    FetchMediaCatalog,
+    PlayMedia,
+    ToggleRadioFav,
     Refresh,
     ResetSetup,
 };
@@ -38,7 +41,8 @@ enum class CommandType : uint8_t {
 struct Command {
     CommandType type;
     char arg1[193];
-    char arg2[97];
+    char arg2[193];
+    char arg3[97];
     int value;
     uint8_t rgb[3];
 };
@@ -91,6 +95,21 @@ bool dashboard_matches(const PanelSnapshot &current, const PanelSnapshot &parsed
     if (std::memcmp(&current.energy, &parsed.energy, sizeof(PanelEnergy)) != 0) {
         return false;
     }
+    if (current.has_active_media != parsed.has_active_media ||
+        current.media_player_count != parsed.media_player_count ||
+        current.spotify_ready != parsed.spotify_ready ||
+        std::strcmp(current.spotify_message, parsed.spotify_message) != 0) {
+        return false;
+    }
+    if (current.has_active_media &&
+        std::memcmp(&current.active_media, &parsed.active_media, sizeof(PanelMediaPlayer)) != 0) {
+        return false;
+    }
+    for (size_t i = 0; i < current.media_player_count; ++i) {
+        if (std::memcmp(&current.media_players[i], &parsed.media_players[i], sizeof(PanelMediaPlayer)) != 0) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -122,6 +141,14 @@ void apply_dashboard(const PanelSnapshot &parsed, bool force_ready) {
     copy_str(shared_snapshot.area, parsed.area);
     shared_snapshot.has_media_player = parsed.has_media_player;
     shared_snapshot.media_player = parsed.media_player;
+    shared_snapshot.has_active_media = parsed.has_active_media;
+    shared_snapshot.active_media = parsed.active_media;
+    shared_snapshot.media_player_count = parsed.media_player_count;
+    for (size_t i = 0; i < parsed.media_player_count && i < 16; ++i) {
+        shared_snapshot.media_players[i] = parsed.media_players[i];
+    }
+    shared_snapshot.spotify_ready = parsed.spotify_ready;
+    copy_str(shared_snapshot.spotify_message, parsed.spotify_message);
     shared_snapshot.entity_count = parsed.entity_count;
     for (size_t i = 0; i < parsed.entity_count && i < 72; ++i) {
         shared_snapshot.entities[i] = parsed.entities[i];
@@ -233,6 +260,119 @@ void execute_action(const char *entity_id, const char *action, int value, const 
         apply_dashboard(scratch_snapshot, false);
         ESP_LOGI(tag, "event=action_confirmed entity=%s action=%s", entity_id, action);
     }
+}
+
+/** Fetch Radio Browser or Spotify catalog items asynchronously into shared_snapshot. */
+void handle_fetch_media_catalog(const char *source, const char *filter) {
+    if (!active_creds.origin[0] || !active_creds.token[0]) return;
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    copy_str(shared_snapshot.media_catalog_source, source);
+    copy_str(shared_snapshot.media_catalog_filter, filter);
+    shared_snapshot.media_catalog_loading = true;
+    ++shared_snapshot.revision;
+    xSemaphoreGive(state_mutex);
+
+    if (!panel_wifi_reconnect()) {
+        xSemaphoreTake(state_mutex, portMAX_DELAY);
+        shared_snapshot.media_catalog_loading = false;
+        shared_snapshot.media_catalog_ready = false;
+        copy_str(shared_snapshot.media_catalog_message, "Geen wifi-verbinding.");
+        ++shared_snapshot.revision;
+        xSemaphoreGive(state_mutex);
+        return;
+    }
+
+    char path[128];
+    std::snprintf(path, sizeof(path), "/api/home_control_center/media/catalog?source=%s&filter=%s",
+                  source, filter);
+    const int status = panel_http_request(active_creds.origin, path, nullptr, active_creds.token,
+                                          http_buffer, response_capacity, active_creds.verify_tls);
+    if (status == 401) {
+        handle_revoked_token();
+        return;
+    }
+    scratch_snapshot = {};
+    const bool parsed = (status == 200) && panel_parse_media_catalog(http_buffer, scratch_snapshot);
+
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    shared_snapshot.media_catalog_loading = false;
+    if (parsed) {
+        copy_str(shared_snapshot.media_catalog_source, scratch_snapshot.media_catalog_source);
+        copy_str(shared_snapshot.media_catalog_filter, scratch_snapshot.media_catalog_filter);
+        shared_snapshot.media_catalog_ready = scratch_snapshot.media_catalog_ready;
+        copy_str(shared_snapshot.media_catalog_message, scratch_snapshot.media_catalog_message);
+        shared_snapshot.media_catalog_count = scratch_snapshot.media_catalog_count;
+        for (size_t i = 0; i < scratch_snapshot.media_catalog_count && i < 24; ++i) {
+            shared_snapshot.media_catalog[i] = scratch_snapshot.media_catalog[i];
+        }
+    } else {
+        shared_snapshot.media_catalog_ready = false;
+        shared_snapshot.media_catalog_count = 0;
+        copy_str(shared_snapshot.media_catalog_message,
+                 status == 404 ? "Update Home Control Center in HACS naar v0.0.5 en herstart HA."
+                               : "Mediacatalogus kon niet worden geladen.");
+    }
+    ++shared_snapshot.revision;
+    xSemaphoreGive(state_mutex);
+}
+
+/** Play a Radio Browser or Spotify item on the chosen media_player. */
+void handle_play_media(const char *player_id, const char *media_id, const char *media_type) {
+    if (!active_creds.origin[0] || !active_creds.token[0]) return;
+    cJSON *body = cJSON_CreateObject();
+    if (!body) return;
+    cJSON_AddStringToObject(body, "entity_id", player_id);
+    cJSON_AddStringToObject(body, "action", "play_media");
+    cJSON_AddStringToObject(body, "media_id", media_id);
+    cJSON_AddStringToObject(body, "media_type", media_type && media_type[0] ? media_type : "music");
+    cJSON_AddStringToObject(body, "period", active_energy_period[0] ? active_energy_period : "day");
+    char *json = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    if (!json) return;
+
+    const int status = panel_http_request(active_creds.origin, "/api/home_control_center/action",
+                                          json, active_creds.token, http_buffer, response_capacity,
+                                          active_creds.verify_tls);
+    cJSON_free(json);
+    if (status == 401) {
+        handle_revoked_token();
+        return;
+    }
+    if (status == 200) {
+        scratch_snapshot = {};
+        if (panel_parse_dashboard(http_buffer, scratch_snapshot)) {
+            apply_dashboard(scratch_snapshot, false);
+        }
+    }
+}
+
+/** Toggle a Radio Browser station favorite and immediately refresh the visible radio list. */
+void handle_toggle_radio_fav(const char *media_id, const char *name, const char *media_type) {
+    if (!active_creds.origin[0] || !active_creds.token[0]) return;
+    cJSON *body = cJSON_CreateObject();
+    if (!body) return;
+    cJSON_AddStringToObject(body, "entity_id", "media_player.radio");
+    cJSON_AddStringToObject(body, "action", "toggle_radio_favorite");
+    cJSON_AddStringToObject(body, "media_id", media_id);
+    cJSON_AddStringToObject(body, "name", name);
+    cJSON_AddStringToObject(body, "media_type", media_type && media_type[0] ? media_type : "music");
+    char *json = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    if (!json) return;
+
+    const int status = panel_http_request(active_creds.origin, "/api/home_control_center/action",
+                                          json, active_creds.token, http_buffer, response_capacity,
+                                          active_creds.verify_tls);
+    cJSON_free(json);
+    if (status == 401) {
+        handle_revoked_token();
+        return;
+    }
+    char cur_filt[12]{};
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    copy_str(cur_filt, shared_snapshot.media_catalog_filter[0] ? shared_snapshot.media_catalog_filter : "all");
+    xSemaphoreGive(state_mutex);
+    handle_fetch_media_catalog("radio", cur_filt);
 }
 
 /** Scan nearby 2.4 GHz Wi-Fi networks and publish the list to the wizard UI. */
@@ -522,6 +662,16 @@ void worker_task(void *) {
                 fetch_dashboard(false);
                 next_poll_us = esp_timer_get_time() + poll_interval_us;
                 break;
+            case CommandType::FetchMediaCatalog:
+                handle_fetch_media_catalog(cmd.arg1, cmd.arg2);
+                break;
+            case CommandType::PlayMedia:
+                handle_play_media(cmd.arg1, cmd.arg2, cmd.arg3);
+                next_poll_us = esp_timer_get_time() + poll_interval_us;
+                break;
+            case CommandType::ToggleRadioFav:
+                handle_toggle_radio_fav(cmd.arg1, cmd.arg2, cmd.arg3);
+                break;
             case CommandType::Refresh:
                 fetch_dashboard(false);
                 next_poll_us = esp_timer_get_time() + poll_interval_us;
@@ -684,6 +834,35 @@ bool panel_set_energy_period(const char *period) {
     Command cmd{};
     cmd.type = CommandType::SetEnergyPeriod;
     copy_str(cmd.arg1, period);
+    return enqueue(cmd);
+}
+
+bool panel_fetch_media_catalog(const char *source, const char *filter) {
+    if (!source || !filter) return false;
+    Command cmd{};
+    cmd.type = CommandType::FetchMediaCatalog;
+    copy_str(cmd.arg1, source);
+    copy_str(cmd.arg2, filter);
+    return enqueue(cmd);
+}
+
+bool panel_play_media(const char *player_id, const char *media_id, const char *media_type) {
+    if (!player_id || !player_id[0] || !media_id || !media_id[0]) return false;
+    Command cmd{};
+    cmd.type = CommandType::PlayMedia;
+    copy_str(cmd.arg1, player_id);
+    copy_str(cmd.arg2, media_id);
+    copy_str(cmd.arg3, media_type ? media_type : "music");
+    return enqueue(cmd);
+}
+
+bool panel_toggle_radio_favorite(const char *media_id, const char *name, const char *media_type) {
+    if (!media_id || !media_id[0]) return false;
+    Command cmd{};
+    cmd.type = CommandType::ToggleRadioFav;
+    copy_str(cmd.arg1, media_id);
+    copy_str(cmd.arg2, name ? name : media_id);
+    copy_str(cmd.arg3, media_type ? media_type : "music");
     return enqueue(cmd);
 }
 

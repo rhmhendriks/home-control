@@ -45,12 +45,22 @@ struct PanelEntity {
     bool color_active;
 };
 
-/** Extended media metadata for the configured default room media player. */
+/** Extended media metadata for a Home Assistant media_player entity. */
 struct PanelMediaPlayer {
     PanelEntity base;
     char title[97];
     char artist[97];
     int8_t volume; // 0..100, or -1 if unavailable
+    bool muted;
+    bool is_default;
+};
+
+/** Playable Radio Browser station or Spotify playlist entry. */
+struct PanelMediaItem {
+    char id[193];
+    char name[97];
+    char type[49];
+    bool favorite;
 };
 
 /** Numeric values for the Energy page distribution diagram (null/absent flags kept explicit). */
@@ -84,7 +94,7 @@ struct PanelEnergyFlow {
     float water_m3;
 };
 
-/** Energy circles (2-6 + layout), daily stats (0-4), flow, and individual meters (0-8). */
+/** Energy circles (2-6 + layout), daily stats (0-4), flow, and individual meters (0-20). */
 struct PanelEnergy {
     char layout[16];
     size_t circle_count;
@@ -92,8 +102,8 @@ struct PanelEnergy {
     size_t stat_count;
     PanelEntity stats[4];
     size_t device_count;
-    PanelEntity devices[8];
-    bool device_favorite[8];
+    PanelEntity devices[20];
+    bool device_favorite[20];
     PanelEnergyFlow flow;
 };
 
@@ -116,6 +126,19 @@ struct PanelSnapshot {
     bool stale;
     bool has_media_player;
     PanelMediaPlayer media_player;
+    bool has_active_media;
+    PanelMediaPlayer active_media;
+    size_t media_player_count;
+    PanelMediaPlayer media_players[16];
+    bool spotify_ready;
+    char spotify_message[129];
+    char media_catalog_source[12];
+    char media_catalog_filter[12];
+    bool media_catalog_loading;
+    bool media_catalog_ready;
+    char media_catalog_message[129];
+    size_t media_catalog_count;
+    PanelMediaItem media_catalog[24];
     size_t profile_count;
     size_t entity_count;
     PanelProfile profiles[16];
@@ -146,6 +169,12 @@ bool panel_trigger_rgb(const char *entity_id, uint8_t r, uint8_t g, uint8_t b);
 bool panel_set_rotation(int degrees);
 /** Switch the active Home Assistant Energy period ("day", "week", "month", "year") and refresh. */
 bool panel_set_energy_period(const char *period);
+/** Load Radio Browser or Spotify items into snapshot.media_catalog asynchronously. */
+bool panel_fetch_media_catalog(const char *source, const char *filter);
+/** Start playback of a Radio Browser or Spotify item on the chosen media_player. */
+bool panel_play_media(const char *player_id, const char *media_id, const char *media_type);
+/** Toggle a Radio Browser station's favorite flag in Home Assistant. */
+bool panel_toggle_radio_favorite(const char *media_id, const char *name, const char *media_type);
 /** Request an immediate dashboard refresh from Home Assistant. */
 bool panel_request_refresh();
 /** Forget saved configuration and restart the first-boot wizard. */

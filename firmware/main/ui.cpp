@@ -49,6 +49,24 @@ char dialog_light_id[129]{};
 bool dialog_color_mode;
 int energy_tab;            // 0 = Energieverdeling, 1 = Apparaten
 int energy_period_idx = 1; // 0 = Nu, 1 = Vandaag, 2 = Week, 3 = Maand, 4 = Jaar
+enum class MediaDialog : uint8_t { None, Volume, Cast, Source };
+MediaDialog active_media_dialog = MediaDialog::None;
+char media_dialog_player_id[129]{};
+char selected_media_player_id[129]{};
+int media_tab;             // 0 = Radio, 1 = Spotify, 2 = Nu spelend
+int radio_filter = 1;      // 0 = Favorieten, 1 = Alles
+bool media_catalog_requested;
+
+struct FlowDotAnim {
+    lv_obj_t *obj;
+    const lv_point_precise_t *pts;
+    uint32_t count;
+    int diam;
+    float phase;
+    float speed;
+};
+FlowDotAnim flow_dots[5]{};
+size_t flow_dot_count;
 bool ha_use_https = true;
 bool ha_verify_tls = false;
 bool ha_ip_keypad = true;
@@ -97,6 +115,8 @@ const lv_buttonmatrix_ctrl_t code_kb_ctrl[] = {
 
 /** Forward declaration for pairing box focus updater. */
 void refresh_code_boxes(bool focused);
+/** Ensure the active Radio Browser or Spotify catalog is loaded for Media / Source popup. */
+void ensure_media_catalog(bool force = false);
 
 /** Rebuild the active page and its orientation-specific navigation. */
 void render();
@@ -104,12 +124,14 @@ void render();
 /** Record touch activity for the ambient timeout. */
 void activity(lv_event_t *) { last_touch = lv_tick_get(); }
 
-/** Handle navigation from a sidebar/bottom-bar button or the ambient background. */
+/** Handle navigation from a sidebar/bottom-bar button, moon icon, or the ambient background. */
 void select_page(lv_event_t *event) {
     last_touch = lv_tick_get();
     reset_confirm = false;
     dialog_light_id[0] = '\0';
+    active_media_dialog = MediaDialog::None;
     current = static_cast<Page>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
+    if (current == Page::Media) ensure_media_catalog(false);
     ESP_LOGI("ui", "event=navigate page=%s", page_title(current));
     render();
 }
@@ -585,10 +607,60 @@ void close_light_dialog(lv_event_t *) {
     last_touch = lv_tick_get();
 }
 
-/** Send room media player volume slider value to HA on release. */
+/** Resolve the currently selected speaker ID (defaulting to the profile's default media player). */
+const char *resolved_media_player_id() {
+    if (selected_media_player_id[0]) {
+        for (size_t i = 0; i < snapshot.media_player_count && i < 16; ++i) {
+            if (std::strcmp(snapshot.media_players[i].base.id, selected_media_player_id) == 0) {
+                return selected_media_player_id;
+            }
+        }
+    }
+    if (snapshot.has_media_player && snapshot.media_player.base.id[0]) {
+        return snapshot.media_player.base.id;
+    }
+    if (snapshot.media_player_count > 0) {
+        return snapshot.media_players[0].base.id;
+    }
+    return "";
+}
+
+/** Look up a media player's live snapshot by entity_id. */
+const PanelMediaPlayer *find_media_player(const char *id) {
+    if (!id || !id[0]) return nullptr;
+    for (size_t i = 0; i < snapshot.media_player_count && i < 16; ++i) {
+        if (std::strcmp(snapshot.media_players[i].base.id, id) == 0) {
+            return &snapshot.media_players[i];
+        }
+    }
+    if (snapshot.has_active_media && std::strcmp(snapshot.active_media.base.id, id) == 0) {
+        return &snapshot.active_media;
+    }
+    if (snapshot.has_media_player && std::strcmp(snapshot.media_player.base.id, id) == 0) {
+        return &snapshot.media_player;
+    }
+    return nullptr;
+}
+
+/** Ensure Radio Browser or Spotify catalog matches the active media tab & filter. */
+void ensure_media_catalog(bool force) {
+    const char *src = (media_tab == 1) ? "spotify" : "radio";
+    const char *filt = (media_tab == 0 && radio_filter == 0) ? "favorites" : "all";
+    const bool matches = std::strcmp(snapshot.media_catalog_source, src) == 0 &&
+                         std::strcmp(snapshot.media_catalog_filter, filt) == 0;
+    if (force || (!matches && !snapshot.media_catalog_loading) ||
+        (!media_catalog_requested && snapshot.media_catalog_count == 0)) {
+        media_catalog_requested = true;
+        panel_fetch_media_catalog(src, filt);
+    }
+}
+
+/** Send volume slider value to a specific HA media_player on release. */
 void media_volume_cb(lv_event_t *event) {
     const lv_event_code_t code = lv_event_get_code(event);
     auto *slider = static_cast<lv_obj_t *>(lv_event_get_target(event));
+    const char *pid = static_cast<const char *>(lv_event_get_user_data(event));
+    if (!pid || !pid[0]) pid = snapshot.has_media_player ? snapshot.media_player.base.id : "";
     if (code == LV_EVENT_PRESSED) {
         slider_dragging = true;
     } else if (code == LV_EVENT_VALUE_CHANGED) {
@@ -597,9 +669,8 @@ void media_volume_cb(lv_event_t *event) {
         if (val_lbl) lv_label_set_text_fmt(val_lbl, "%d%%", static_cast<int>(lv_slider_get_value(slider)));
     } else if (code == LV_EVENT_RELEASED) {
         slider_dragging = false;
-        if (snapshot.has_media_player) {
-            panel_trigger_action(snapshot.media_player.base.id, "volume_set",
-                                 static_cast<int>(lv_slider_get_value(slider)));
+        if (pid[0]) {
+            panel_trigger_action(pid, "volume_set", static_cast<int>(lv_slider_get_value(slider)));
         }
         if (pending_rerender) {
             pending_rerender = false;
@@ -614,6 +685,128 @@ void media_action(lv_event_t *event) {
     const char *action = static_cast<const char *>(lv_event_get_user_data(event));
     if (snapshot.has_media_player && action) {
         panel_trigger_action(snapshot.media_player.base.id, action);
+    }
+    last_touch = lv_tick_get();
+}
+
+/** Trigger an action on the lockscreen/active media player (play_pause, stop, prev, next). */
+void active_media_action(lv_event_t *event) {
+    const char *action = static_cast<const char *>(lv_event_get_user_data(event));
+    if (snapshot.has_active_media && action) {
+        panel_trigger_action(snapshot.active_media.base.id, action);
+    }
+    last_touch = lv_tick_get();
+}
+
+/** Trigger transport action on a specific indexed player from snapshot.media_players. */
+void indexed_player_action(lv_event_t *event) {
+    const uintptr_t packed = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    const size_t idx = packed >> 4;
+    const unsigned op = static_cast<unsigned>(packed & 0xFu);
+    if (idx < snapshot.media_player_count && idx < 16) {
+        constexpr const char *ops[4] = {"media_previous_track", "media_play_pause", "media_next_track", "media_stop"};
+        if (op < 4) panel_trigger_action(snapshot.media_players[idx].base.id, ops[op]);
+    }
+    last_touch = lv_tick_get();
+}
+
+/** Open the Volume, Cast ("Afspelen op"), or Source ("Audiobron") modal popup for a player. */
+void open_media_dialog_cb(lv_event_t *event) {
+    const uintptr_t packed = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    const auto kind = static_cast<MediaDialog>(packed & 0x3u);
+    const size_t slot = packed >> 2;
+    const char *pid = "";
+    if (slot == 0xFE && snapshot.has_active_media) {
+        pid = snapshot.active_media.base.id;
+    } else if (slot == 0xFD) {
+        pid = resolved_media_player_id();
+    } else if (slot < snapshot.media_player_count && slot < 16) {
+        pid = snapshot.media_players[slot].base.id;
+    } else if (snapshot.has_media_player) {
+        pid = snapshot.media_player.base.id;
+    }
+    if (!pid[0]) return;
+    std::snprintf(media_dialog_player_id, sizeof(media_dialog_player_id), "%s", pid);
+    active_media_dialog = kind;
+    if (kind == MediaDialog::Source) {
+        if (media_tab == 2) media_tab = 0;
+        ensure_media_catalog(false);
+    }
+    render();
+    last_touch = lv_tick_get();
+}
+
+void close_media_dialog_cb(lv_event_t *) {
+    active_media_dialog = MediaDialog::None;
+    render();
+    last_touch = lv_tick_get();
+}
+
+void dialog_volume_step_cb(lv_event_t *event) {
+    const int op = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(event)));
+    const PanelMediaPlayer *mp = find_media_player(media_dialog_player_id);
+    if (!mp) return;
+    if (op == 0) {
+        panel_trigger_action(mp->base.id, "volume_mute", mp->muted ? 0 : 1);
+    } else {
+        int vol = (mp->volume >= 0 ? mp->volume : 30) + op;
+        if (vol < 0) vol = 0;
+        if (vol > 100) vol = 100;
+        panel_trigger_action(mp->base.id, "volume_set", vol);
+    }
+    last_touch = lv_tick_get();
+}
+
+void select_cast_player_cb(lv_event_t *event) {
+    const size_t idx = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    if (idx < snapshot.media_player_count && idx < 16) {
+        std::snprintf(selected_media_player_id, sizeof(selected_media_player_id), "%s",
+                      snapshot.media_players[idx].base.id);
+    }
+    active_media_dialog = MediaDialog::None;
+    render();
+    last_touch = lv_tick_get();
+}
+
+void select_media_tab_cb(lv_event_t *event) {
+    media_tab = static_cast<int>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
+    if (media_tab == 0 || media_tab == 1) ensure_media_catalog(true);
+    render();
+    last_touch = lv_tick_get();
+}
+
+void select_radio_filter_cb(lv_event_t *event) {
+    radio_filter = static_cast<int>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
+    ensure_media_catalog(true);
+    render();
+    last_touch = lv_tick_get();
+}
+
+void refresh_media_catalog_cb(lv_event_t *) {
+    ensure_media_catalog(true);
+    last_touch = lv_tick_get();
+}
+
+void play_catalog_item_cb(lv_event_t *event) {
+    const size_t idx = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    if (idx < snapshot.media_catalog_count && idx < 24) {
+        const char *target = (active_media_dialog == MediaDialog::Source && media_dialog_player_id[0])
+                                 ? media_dialog_player_id
+                                 : resolved_media_player_id();
+        if (target[0]) {
+            panel_play_media(target, snapshot.media_catalog[idx].id, snapshot.media_catalog[idx].type);
+        }
+        active_media_dialog = MediaDialog::None;
+        render();
+    }
+    last_touch = lv_tick_get();
+}
+
+void toggle_radio_fav_cb(lv_event_t *event) {
+    const size_t idx = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    if (idx < snapshot.media_catalog_count && idx < 24) {
+        const PanelMediaItem &it = snapshot.media_catalog[idx];
+        panel_toggle_radio_favorite(it.id, it.name, it.type);
     }
     last_touch = lv_tick_get();
 }
@@ -641,10 +834,43 @@ void select_energy_period(lv_event_t *event) {
 /** Toggle one of the 2 ambient favorite energy devices directly from the Energy page. */
 void toggle_energy_fav_cb(lv_event_t *event) {
     const auto idx = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
-    if (idx < snapshot.energy.device_count && idx < 8) {
+    if (idx < snapshot.energy.device_count && idx < 20) {
         panel_trigger_action(snapshot.energy.devices[idx].id, "toggle_energy_favorite");
     }
     last_touch = lv_tick_get();
+}
+
+/** Render a crisp vector crescent moon button in the top-left corner to return to Ambient. */
+lv_obj_t *moon_button(lv_obj_t *parent) {
+    lv_obj_t *btn = lv_button_create(parent);
+    lv_obj_set_size(btn, 44, 44);
+    lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(0x1D2128), 0);
+    lv_obj_set_style_border_width(btn, 1, 0);
+    lv_obj_set_style_border_color(btn, lv_color_hex(0x2F3540), 0);
+    lv_obj_set_style_shadow_width(btn, 0, 0);
+    lv_obj_set_style_pad_all(btn, 0, 0);
+    lv_obj_add_event_cb(btn, select_page, LV_EVENT_CLICKED,
+                        reinterpret_cast<void *>(static_cast<uintptr_t>(Page::Ambient)));
+
+    lv_obj_t *outer = lv_obj_create(btn);
+    clear_box(outer);
+    lv_obj_set_size(outer, 20, 20);
+    lv_obj_set_style_radius(outer, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(outer, lv_color_hex(0xE0C38B), 0);
+    lv_obj_set_style_bg_opa(outer, LV_OPA_COVER, 0);
+    lv_obj_align(outer, LV_ALIGN_CENTER, -1, 0);
+    lv_obj_set_clickable(outer, false);
+
+    lv_obj_t *cut = lv_obj_create(btn);
+    clear_box(cut);
+    lv_obj_set_size(cut, 17, 17);
+    lv_obj_set_style_radius(cut, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(cut, lv_color_hex(0x1D2128), 0);
+    lv_obj_set_style_bg_opa(cut, LV_OPA_COVER, 0);
+    lv_obj_align(cut, LV_ALIGN_CENTER, 5, -4);
+    lv_obj_set_clickable(cut, false);
+    return btn;
 }
 
 /** Trigger a manual dashboard refresh from Home. */
@@ -1217,11 +1443,15 @@ void home(lv_obj_t *body, bool portrait) {
     lv_obj_set_style_pad_all(content, 24, 0);
     lv_obj_set_scrollable(content, true);
 
-    // Header: display/room title, connection badge, refresh button.
+    // Header: moon button (top-left) + display/room title, connection badge, refresh button.
     lv_obj_t *header = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
     lv_obj_set_flex_align(header, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-    lv_obj_t *title_col = column(header, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 2);
+    lv_obj_t *header_left = row(header, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 12);
+    lv_obj_set_flex_align(header_left, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    moon_button(header_left);
+
+    lv_obj_t *title_col = column(header_left, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 2);
     char heading_buf[110];
     std::snprintf(heading_buf, sizeof(heading_buf), "%s.",
                   snapshot.area[0] ? snapshot.area : (snapshot.display_name[0] ? snapshot.display_name : "Home"));
@@ -1299,8 +1529,15 @@ void home(lv_obj_t *body, bool portrait) {
         lv_obj_t *mtop = row(card, LV_PCT(100), LV_SIZE_CONTENT, 12);
         lv_obj_set_flex_align(mtop, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-        lv_obj_t *meta = column(mtop, 0, LV_SIZE_CONTENT, 2);
+        lv_obj_t *meta = lv_button_create(mtop);
+        clear_box(meta);
         lv_obj_set_flex_grow(meta, 1);
+        lv_obj_set_height(meta, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(meta, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_row(meta, 2, 0);
+        lv_obj_set_style_shadow_width(meta, 0, 0);
+        lv_obj_add_event_cb(meta, open_media_dialog_cb, LV_EVENT_CLICKED,
+                            reinterpret_cast<void *>(static_cast<uintptr_t>((0xFFu << 2) | static_cast<unsigned>(MediaDialog::Source))));
         text(meta, mp.base.name, &ui_font_14, col_accent);
         char headline[128];
         if (mp.title[0]) {
@@ -1317,9 +1554,14 @@ void home(lv_obj_t *body, bool portrait) {
             lv_label_set_long_mode(art, LV_LABEL_LONG_DOT);
         }
 
-        lv_obj_t *pp = button(mtop, playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY, media_action,
+        lv_obj_t *mbtns = row(mtop, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 8);
+        lv_obj_t *pp = button(mbtns, playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY, media_action,
                               const_cast<char *>("media_play_pause"), true);
-        lv_obj_set_size(pp, 54, 44);
+        lv_obj_set_size(pp, 50, 44);
+        lv_obj_t *cast_b = button(mbtns, LV_SYMBOL_WIFI, open_media_dialog_cb,
+                                  reinterpret_cast<void *>(static_cast<uintptr_t>((0xFFu << 2) | static_cast<unsigned>(MediaDialog::Cast))),
+                                  false);
+        lv_obj_set_size(cast_b, 48, 44);
 
         // Inline volume slider matching prototype/app.js room media player
         if (mp.volume >= 0) {
@@ -1451,15 +1693,44 @@ void draw_flow_line(lv_obj_t *canvas, const lv_point_precise_t *pts, uint32_t co
     lv_obj_set_style_line_opa(line, LV_OPA_COVER, 0);
 }
 
-/** Place a small circular flow dot centered at (cx, cy). */
-void draw_flow_dot(lv_obj_t *canvas, int cx, int cy, int diameter, uint32_t color) {
+/** Register a glowing animated flow dot traveling continuously along a polyline path. */
+void add_flow_dot_anim(lv_obj_t *canvas, const lv_point_precise_t *pts, uint32_t count,
+                       int diameter, uint32_t color, float speed, float init_phase = 0.0f) {
+    if (!pts || count < 2 || flow_dot_count >= 5) return;
     lv_obj_t *dot = lv_obj_create(canvas);
     clear_box(dot);
     lv_obj_set_size(dot, diameter, diameter);
-    lv_obj_set_pos(dot, cx - diameter / 2, cy - diameter / 2);
+    lv_obj_set_pos(dot, static_cast<int>(pts[0].x) - diameter / 2,
+                   static_cast<int>(pts[0].y) - diameter / 2);
     lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(dot, lv_color_hex(color), 0);
     lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+    lv_obj_set_style_shadow_width(dot, 14, 0);
+    lv_obj_set_style_shadow_spread(dot, 2, 0);
+    lv_obj_set_style_shadow_color(dot, lv_color_hex(color), 0);
+    lv_obj_set_style_shadow_opa(dot, LV_OPA_70, 0);
+    flow_dots[flow_dot_count++] = {dot, pts, count, diameter, init_phase, speed};
+}
+
+/** Advance all active energy flow dots smoothly along their lines/curves. */
+void flow_anim_timer(lv_timer_t *) {
+    if (current != Page::Energy || energy_tab != 0 || flow_dot_count == 0 || slider_dragging) return;
+    for (size_t i = 0; i < flow_dot_count; ++i) {
+        FlowDotAnim &d = flow_dots[i];
+        if (!d.obj || !d.pts || d.count < 2) continue;
+        d.phase += d.speed;
+        if (d.phase >= 1.0f) d.phase -= 1.0f;
+        const float scaled = d.phase * static_cast<float>(d.count - 1);
+        uint32_t seg = static_cast<uint32_t>(scaled);
+        if (seg >= d.count - 1) seg = d.count - 2;
+        const float frac = scaled - static_cast<float>(seg);
+        const float x = static_cast<float>(d.pts[seg].x) +
+                        frac * static_cast<float>(d.pts[seg + 1].x - d.pts[seg].x);
+        const float y = static_cast<float>(d.pts[seg].y) +
+                        frac * static_cast<float>(d.pts[seg + 1].y - d.pts[seg].y);
+        lv_obj_set_pos(d.obj, static_cast<int>(std::lround(x)) - d.diam / 2,
+                       static_cast<int>(std::lround(y)) - d.diam / 2);
+    }
 }
 
 /** Render a standard single-ring node on the 5-node Energieverdeling canvas. */
@@ -1545,9 +1816,11 @@ void render_ha_distribution(lv_obj_t *parent, const PanelEnergyFlow &fl, bool li
     draw_flow_line(canvas, pts_solar_to_home, 11, has_solar_home ? c_solar : c_solar, has_solar_home ? 3 : 2);
     draw_flow_line(canvas, pts_grid_to_home, 2, has_grid_in ? c_grid : c_dim_line, 2);
 
-    if (has_gas) draw_flow_dot(canvas, 568, 174, 10, c_gas);
-    if (has_grid_in) draw_flow_dot(canvas, 224, 296, 12, c_grid);
-    if (has_export) draw_flow_dot(canvas, 224, 275, 10, c_export);
+    if (has_low) add_flow_dot_anim(canvas, pts_low_to_grid, 2, 10, c_low_carbon, 0.028f, 0.0f);
+    if (has_gas) add_flow_dot_anim(canvas, pts_gas_to_home, 2, 10, c_gas, 0.025f, 0.35f);
+    if (has_grid_in) add_flow_dot_anim(canvas, pts_grid_to_home, 2, 12, c_grid, 0.018f, 0.15f);
+    if (has_export) add_flow_dot_anim(canvas, pts_solar_to_grid, 11, 10, c_export, 0.020f, 0.5f);
+    if (has_solar_home) add_flow_dot_anim(canvas, pts_solar_to_home, 11, 10, c_solar, 0.020f, 0.7f);
 
     constexpr int diam = 134;
 
@@ -1651,7 +1924,7 @@ void render_ha_distribution(lv_obj_t *parent, const PanelEnergyFlow &fl, bool li
         lv_obj_set_size(arc, diam, diam);
         lv_obj_center(arc);
         lv_obj_remove_style(arc, nullptr, LV_PART_KNOB);
-        lv_obj_remove_flag(arc, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_clickable(arc, false);
         lv_arc_set_rotation(arc, 140); // Matches HA screenshot: green across top-left/top, blue bottom-right
         lv_arc_set_bg_angles(arc, 0, 360);
         lv_arc_set_angles(arc, start_deg, end_deg);
@@ -1690,10 +1963,13 @@ void energy_page(lv_obj_t *body, bool portrait) {
     lv_obj_set_style_pad_all(content, 24, 0);
     lv_obj_set_scrollable(content, true);
 
-    // Header + Energieverdeling / Apparaten tabs
+    // Header: moon button (top-left) + Energie title + Verdeling / Apparaten tabs
     lv_obj_t *header = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
     lv_obj_set_flex_align(header, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    text(header, "Energie.", &ui_font_28, col_text);
+    lv_obj_t *hleft = row(header, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 12);
+    lv_obj_set_flex_align(hleft, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    moon_button(hleft);
+    text(hleft, "Energie.", &ui_font_28, col_text);
     lv_obj_t *tabs = row(header, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 10);
     lv_obj_t *t_flow = button(tabs, "Verdeling", select_energy_tab, reinterpret_cast<void *>(0), energy_tab == 0);
     lv_obj_t *t_devs = button(tabs, "Apparaten", select_energy_tab, reinterpret_cast<void *>(1), energy_tab == 1);
@@ -1772,7 +2048,7 @@ void energy_page(lv_obj_t *body, bool portrait) {
                  &ui_font_14, col_muted);
             return;
         }
-        for (size_t i = 0; i < en.device_count && i < 8; ++i) {
+        for (size_t i = 0; i < en.device_count && i < 20; ++i) {
             const PanelEntity &dev = en.devices[i];
             const bool fav = en.device_favorite[i];
             lv_obj_t *card = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
@@ -1784,8 +2060,9 @@ void energy_page(lv_obj_t *body, bool portrait) {
             lv_obj_t *name_lbl = text(left, dev.name, &ui_font_16, col_text);
             lv_obj_set_width(name_lbl, LV_PCT(100));
             lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_DOT);
-            text(left, fav ? "Favoriet op rustscherm" : "Verbruiker", &ui_font_14,
-                 fav ? col_accent : col_muted);
+            const char *sub_lbl = fav ? "Favoriet op rustscherm"
+                                      : (std::strcmp(dev.scope, "live") == 0 ? "Actueel (Nu)" : "Energie-apparaat");
+            text(left, sub_lbl, &ui_font_14, fav ? col_accent : col_muted);
 
             char vbuf[64];
             format_state(dev, vbuf, sizeof(vbuf));
@@ -1799,7 +2076,277 @@ void energy_page(lv_obj_t *body, bool portrait) {
     }
 }
 
-/** Render the ambient screen with configurable 2-6 Energy circles, layouts, daily stats, and 2 favorites. */
+/** Render playable Radio Browser or Spotify catalog list (used on Media page & Audiobron popup). */
+void render_media_catalog_list(lv_obj_t *parent, bool in_dialog) {
+    const bool is_spotify = (media_tab == 1);
+    if (!is_spotify) {
+        lv_obj_t *frow = row(parent, LV_PCT(100), LV_SIZE_CONTENT, 8);
+        lv_obj_set_flex_align(frow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_t *chips = row(frow, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 8);
+        lv_obj_t *b_fav = button(chips, "Favorieten", select_radio_filter_cb, reinterpret_cast<void *>(0), radio_filter == 0);
+        lv_obj_t *b_all = button(chips, "Alles", select_radio_filter_cb, reinterpret_cast<void *>(1), radio_filter == 1);
+        lv_obj_set_width(b_fav, 130);
+        lv_obj_set_height(b_fav, 38);
+        lv_obj_set_width(b_all, 100);
+        lv_obj_set_height(b_all, 38);
+        lv_obj_t *ref = button(frow, LV_SYMBOL_REFRESH, refresh_media_catalog_cb, nullptr, false);
+        lv_obj_set_size(ref, 42, 38);
+    }
+
+    if (snapshot.media_catalog_loading) {
+        text(parent, is_spotify ? "Spotify-bibliotheek laden..." : "Radio Browser zenders laden...",
+             &ui_font_16, col_accent);
+        return;
+    }
+
+    if (snapshot.media_catalog_message[0]) {
+        lv_obj_t *mlbl = text(parent, snapshot.media_catalog_message, &ui_font_14,
+                              snapshot.media_catalog_ready ? col_muted : col_warn_text);
+        lv_obj_set_width(mlbl, LV_PCT(100));
+        lv_label_set_long_mode(mlbl, LV_LABEL_LONG_WRAP);
+    }
+
+    lv_obj_t *list = column(parent, LV_PCT(100), in_dialog ? 300 : LV_SIZE_CONTENT, 8);
+    if (in_dialog) lv_obj_set_scrollable(list, true);
+
+    for (size_t i = 0; i < snapshot.media_catalog_count && i < 24; ++i) {
+        const PanelMediaItem &it = snapshot.media_catalog[i];
+        lv_obj_t *item_row = row(list, LV_PCT(100), LV_SIZE_CONTENT, 8);
+        style_card(item_row, false);
+        lv_obj_set_style_pad_ver(item_row, 10, 0);
+        lv_obj_set_style_pad_hor(item_row, 12, 0);
+        lv_obj_set_flex_align(item_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+        lv_obj_t *play_btn = lv_button_create(item_row);
+        clear_box(play_btn);
+        lv_obj_set_flex_grow(play_btn, 1);
+        lv_obj_set_height(play_btn, 36);
+        lv_obj_set_flex_flow(play_btn, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(play_btn, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(play_btn, 10, 0);
+        lv_obj_set_style_shadow_width(play_btn, 0, 0);
+        lv_obj_add_event_cb(play_btn, play_catalog_item_cb, LV_EVENT_CLICKED, reinterpret_cast<void *>(i));
+
+        text(play_btn, LV_SYMBOL_PLAY, &ui_font_16, is_spotify ? 0x1DB954 : col_accent);
+        lv_obj_t *nlbl = text(play_btn, it.name, &ui_font_16, col_text);
+        lv_obj_set_flex_grow(nlbl, 1);
+        lv_label_set_long_mode(nlbl, LV_LABEL_LONG_DOT);
+
+        if (!is_spotify) {
+            lv_obj_t *star = button(item_row, it.favorite ? "★" : "☆", toggle_radio_fav_cb,
+                                    reinterpret_cast<void *>(i), it.favorite);
+            lv_obj_set_size(star, 46, 38);
+        }
+    }
+}
+
+/** Render modal tik-popups for Volume, Afspelen op (Cast), and Audiobron (Radio/Spotify). */
+void render_media_dialog() {
+    if (active_media_dialog == MediaDialog::None) return;
+
+    lv_obj_t *overlay = lv_obj_create(root);
+    lv_obj_set_floating(overlay, true);
+    lv_obj_set_size(overlay, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_pos(overlay, 0, 0);
+    lv_obj_set_style_bg_color(overlay, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(overlay, LV_OPA_70, 0);
+    lv_obj_set_style_border_width(overlay, 0, 0);
+    lv_obj_set_style_radius(overlay, 0, 0);
+    lv_obj_set_flex_flow(overlay, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(overlay, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t *dlg = column(overlay, 520, LV_SIZE_CONTENT, 14);
+    lv_obj_set_style_max_width(dlg, LV_PCT(92), 0);
+    lv_obj_set_style_max_height(dlg, LV_PCT(86), 0);
+    lv_obj_set_style_bg_color(dlg, lv_color_hex(0x202226), 0);
+    lv_obj_set_style_bg_opa(dlg, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(dlg, 1, 0);
+    lv_obj_set_style_border_color(dlg, lv_color_hex(0x343842), 0);
+    lv_obj_set_style_radius(dlg, 18, 0);
+    lv_obj_set_style_pad_all(dlg, 20, 0);
+
+    const char *dlg_title = active_media_dialog == MediaDialog::Volume
+                                ? "Volume"
+                                : (active_media_dialog == MediaDialog::Cast ? "Afspelen op" : "Audiobron");
+    lv_obj_t *top = row(dlg, LV_PCT(100), LV_SIZE_CONTENT, 10);
+    lv_obj_set_flex_align(top, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    text(top, dlg_title, &ui_font_24, col_text);
+    lv_obj_t *close_btn = button(top, LV_SYMBOL_CLOSE, close_media_dialog_cb, nullptr, false);
+    lv_obj_set_size(close_btn, 44, 42);
+
+    const PanelMediaPlayer *mp = find_media_player(media_dialog_player_id);
+
+    if (active_media_dialog == MediaDialog::Volume) {
+        const int vol = (mp && mp->volume >= 0) ? static_cast<int>(mp->volume) : 0;
+        text(dlg, mp ? mp->base.name : "Mediaspeler", &ui_font_16, col_muted);
+        char vbig[24];
+        std::snprintf(vbig, sizeof(vbig), mp && mp->muted ? "Gedempt" : "%d%%", vol);
+        lv_obj_t *big = text(dlg, vbig, &ui_font_28, col_accent);
+        lv_obj_set_width(big, LV_PCT(100));
+        lv_obj_set_style_text_align(big, LV_TEXT_ALIGN_CENTER, 0);
+
+        lv_obj_t *vrow = row(dlg, LV_PCT(100), LV_SIZE_CONTENT, 12);
+        lv_obj_set_flex_align(vrow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        text(vrow, LV_SYMBOL_VOLUME_MAX, &ui_font_16, col_muted);
+        lv_obj_t *sl = accent_slider(vrow, 0, 100, vol);
+        lv_obj_set_flex_grow(sl, 1);
+        lv_obj_add_event_cb(sl, media_volume_cb, LV_EVENT_PRESSED, media_dialog_player_id);
+        lv_obj_add_event_cb(sl, media_volume_cb, LV_EVENT_VALUE_CHANGED, media_dialog_player_id);
+        lv_obj_add_event_cb(sl, media_volume_cb, LV_EVENT_RELEASED, media_dialog_player_id);
+        char vp[16];
+        std::snprintf(vp, sizeof(vp), "%d%%", vol);
+        text(vrow, vp, &ui_font_16, col_text);
+
+        lv_obj_t *steps = row(dlg, LV_PCT(100), LV_SIZE_CONTENT, 10);
+        lv_obj_t *bm = button(steps, "− 5%", dialog_volume_step_cb, reinterpret_cast<void *>(static_cast<intptr_t>(-5)), false);
+        lv_obj_t *bmu = button(steps, (mp && mp->muted) ? "Geluid aan" : "Dempen", dialog_volume_step_cb,
+                               reinterpret_cast<void *>(static_cast<intptr_t>(0)), mp && mp->muted);
+        lv_obj_t *bp = button(steps, "+ 5%", dialog_volume_step_cb, reinterpret_cast<void *>(static_cast<intptr_t>(5)), false);
+        lv_obj_set_flex_grow(bm, 1);
+        lv_obj_set_flex_grow(bmu, 1);
+        lv_obj_set_flex_grow(bp, 1);
+    } else if (active_media_dialog == MediaDialog::Cast) {
+        const char *cur_sel = resolved_media_player_id();
+        lv_obj_t *list = column(dlg, LV_PCT(100), 340, 8);
+        lv_obj_set_scrollable(list, true);
+        if (snapshot.media_player_count == 0) {
+            text(list, "Geen beschikbare mediaspelers gevonden in Home Assistant.", &ui_font_14, col_muted);
+        }
+        for (size_t i = 0; i < snapshot.media_player_count && i < 16; ++i) {
+            const PanelMediaPlayer &p = snapshot.media_players[i];
+            const bool is_sel = std::strcmp(p.base.id, cur_sel) == 0;
+            lv_obj_t *card = lv_button_create(list);
+            lv_obj_set_width(card, LV_PCT(100));
+            lv_obj_set_height(card, LV_SIZE_CONTENT);
+            style_card(card, is_sel);
+            lv_obj_set_flex_flow(card, LV_FLEX_FLOW_ROW);
+            lv_obj_set_flex_align(card, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_set_style_shadow_width(card, 0, 0);
+            lv_obj_add_event_cb(card, select_cast_player_cb, LV_EVENT_CLICKED, reinterpret_cast<void *>(i));
+
+            lv_obj_t *meta = column(card, 0, LV_SIZE_CONTENT, 2);
+            lv_obj_set_flex_grow(meta, 1);
+            char nm[128];
+            std::snprintf(nm, sizeof(nm), "%s%s", p.base.name, p.is_default ? " (standaard)" : "");
+            text(meta, nm, &ui_font_16, col_text);
+            char sb[64];
+            format_state(p.base, sb, sizeof(sb));
+            text(meta, p.title[0] ? p.title : sb, &ui_font_14, is_sel ? col_accent : col_muted);
+            text(card, is_sel ? LV_SYMBOL_OK : LV_SYMBOL_RIGHT, &ui_font_16, is_sel ? col_accent : col_muted);
+        }
+    } else if (active_media_dialog == MediaDialog::Source) {
+        char sub[140];
+        std::snprintf(sub, sizeof(sub), "Afspelen op %s", mp ? mp->base.name : "geselecteerde speler");
+        text(dlg, sub, &ui_font_14, col_accent);
+
+        lv_obj_t *stabs = row(dlg, LV_PCT(100), LV_SIZE_CONTENT, 10);
+        lv_obj_t *tr = button(stabs, "Radio", select_media_tab_cb, reinterpret_cast<void *>(0), media_tab != 1);
+        lv_obj_t *ts = button(stabs, "Spotify", select_media_tab_cb, reinterpret_cast<void *>(1), media_tab == 1);
+        lv_obj_set_flex_grow(tr, 1);
+        lv_obj_set_flex_grow(ts, 1);
+        render_media_catalog_list(dlg, true);
+    }
+
+    lv_obj_t *done = button(dlg, "Gereed", close_media_dialog_cb, nullptr, true);
+    lv_obj_set_width(done, LV_PCT(100));
+}
+
+/** Render the Media page (speaker selector, Radio Browser Favorieten/Alles, Spotify, Nu spelend). */
+void media_page(lv_obj_t *body, bool portrait) {
+    (void)portrait;
+    lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100), 14);
+    lv_obj_set_style_pad_all(content, 24, 0);
+    lv_obj_set_scrollable(content, true);
+
+    // Header: moon button + Media title + "Afspelen op" speaker selector
+    lv_obj_t *header = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
+    lv_obj_set_flex_align(header, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_t *hleft = row(header, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 12);
+    lv_obj_set_flex_align(hleft, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    moon_button(hleft);
+    text(hleft, "Media.", &ui_font_28, col_text);
+
+    const char *sel_id = resolved_media_player_id();
+    const PanelMediaPlayer *sel_mp = find_media_player(sel_id);
+    char speaker_lbl[120];
+    std::snprintf(speaker_lbl, sizeof(speaker_lbl), LV_SYMBOL_WIFI " %s",
+                  sel_mp ? sel_mp->base.name : "Kies speler");
+    lv_obj_t *cast_btn = button(header, speaker_lbl, open_media_dialog_cb,
+                                reinterpret_cast<void *>(static_cast<uintptr_t>((0xFDu << 2) | static_cast<unsigned>(MediaDialog::Cast))),
+                                false);
+    lv_obj_set_width(cast_btn, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_hor(cast_btn, 16, 0);
+
+    // Source tabs: Radio | Spotify | Nu spelend
+    lv_obj_t *tabs = row(content, LV_PCT(100), LV_SIZE_CONTENT, 10);
+    lv_obj_t *t_rad = button(tabs, "Radio", select_media_tab_cb, reinterpret_cast<void *>(0), media_tab == 0);
+    lv_obj_t *t_spo = button(tabs, "Spotify", select_media_tab_cb, reinterpret_cast<void *>(1), media_tab == 1);
+    lv_obj_t *t_now = button(tabs, "Nu spelend", select_media_tab_cb, reinterpret_cast<void *>(2), media_tab == 2);
+    lv_obj_set_flex_grow(t_rad, 1);
+    lv_obj_set_flex_grow(t_spo, 1);
+    lv_obj_set_flex_grow(t_now, 1);
+
+    if (media_tab == 0 || media_tab == 1) {
+        render_media_catalog_list(content, false);
+    } else {
+        size_t active_cnt = 0;
+        for (size_t i = 0; i < snapshot.media_player_count && i < 16; ++i) {
+            const PanelMediaPlayer &p = snapshot.media_players[i];
+            const bool is_playing = std::strcmp(p.base.state, "playing") == 0;
+            const bool is_paused = std::strcmp(p.base.state, "paused") == 0;
+            if (!is_playing && !is_paused) continue;
+            ++active_cnt;
+
+            lv_obj_t *card = column(content, LV_PCT(100), LV_SIZE_CONTENT, 10);
+            style_card(card, is_playing);
+
+            lv_obj_t *top = row(card, LV_PCT(100), LV_SIZE_CONTENT, 10);
+            lv_obj_set_flex_align(top, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_t *meta = column(top, 0, LV_SIZE_CONTENT, 2);
+            lv_obj_set_flex_grow(meta, 1);
+            text(meta, p.base.name, &ui_font_14, col_accent);
+            lv_obj_t *tl = text(meta, p.title[0] ? p.title : (is_playing ? "Speelt af" : "Gepauzeerd"),
+                                &ui_font_20, col_text);
+            lv_obj_set_width(tl, LV_PCT(100));
+            lv_label_set_long_mode(tl, LV_LABEL_LONG_DOT);
+            if (p.artist[0]) text(meta, p.artist, &ui_font_14, col_muted);
+
+            lv_obj_t *ctrls = row(top, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 6);
+            auto mk = [&](const char *sym, unsigned op, bool pri) {
+                lv_obj_t *b = button(ctrls, sym, indexed_player_action,
+                                     reinterpret_cast<void *>(static_cast<uintptr_t>((i << 4) | op)), pri);
+                lv_obj_set_size(b, 44, 42);
+            };
+            mk(LV_SYMBOL_PREV, 0, false);
+            mk(is_playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY, 1, true);
+            mk(LV_SYMBOL_NEXT, 2, false);
+            mk(LV_SYMBOL_STOP, 3, false);
+
+            if (p.volume >= 0) {
+                lv_obj_t *vrow = row(card, LV_PCT(100), LV_SIZE_CONTENT, 10);
+                lv_obj_set_flex_align(vrow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+                text(vrow, LV_SYMBOL_VOLUME_MAX, &ui_font_16, col_muted);
+                lv_obj_t *sl = accent_slider(vrow, 0, 100, p.volume);
+                lv_obj_set_flex_grow(sl, 1);
+                lv_obj_add_event_cb(sl, media_volume_cb, LV_EVENT_PRESSED, const_cast<char *>(p.base.id));
+                lv_obj_add_event_cb(sl, media_volume_cb, LV_EVENT_VALUE_CHANGED, const_cast<char *>(p.base.id));
+                lv_obj_add_event_cb(sl, media_volume_cb, LV_EVENT_RELEASED, const_cast<char *>(p.base.id));
+                char vb[16];
+                std::snprintf(vb, sizeof(vb), "%d%%", static_cast<int>(p.volume));
+                text(vrow, vb, &ui_font_14, col_muted);
+            }
+        }
+        if (active_cnt == 0) {
+            lv_obj_t *empty = column(content, LV_PCT(100), LV_SIZE_CONTENT, 6);
+            style_card(empty);
+            text(empty, "Geen actieve media", &ui_font_20, col_text);
+            text(empty, "Kies een zender bij Radio of een afspeellijst bij Spotify om muziek te starten.",
+                 &ui_font_14, col_muted);
+        }
+    }
+}
+
+/** Render the ambient screen with configurable 2-6 Energy circles, layouts, daily stats, 2 favorites, and active lockscreen media. */
 void ambient(lv_obj_t *body, bool portrait) {
     lv_obj_set_clickable(body, true);
     lv_obj_add_event_cb(body, select_page, LV_EVENT_CLICKED,
@@ -1959,7 +2506,7 @@ void ambient(lv_obj_t *body, bool portrait) {
     lv_obj_set_flex_align(fav_row, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_event_bubble(fav_row, true);
     size_t fav_shown = 0;
-    for (size_t i = 0; i < en.device_count && i < 8 && fav_shown < 2; ++i) {
+    for (size_t i = 0; i < en.device_count && i < 20 && fav_shown < 2; ++i) {
         if (!en.device_favorite[i]) continue;
         char fbuf[168], vbuf[48];
         format_state(en.devices[i], vbuf, sizeof(vbuf));
@@ -1970,6 +2517,51 @@ void ambient(lv_obj_t *body, bool portrait) {
     }
     if (fav_shown == 0) {
         text(fav_row, "Favoriet 1: -- W  ·  Favoriet 2: -- W", &ui_font_14, col_muted);
+    }
+
+    // Active lockscreen media bar (matching prototype/app.js ambient mediaBar with tik-popups).
+    if (snapshot.has_active_media) {
+        const PanelMediaPlayer &am = snapshot.active_media;
+        const bool playing = std::strcmp(am.base.state, "playing") == 0;
+        lv_obj_t *mbar = row(content, LV_PCT(100), LV_SIZE_CONTENT, 8);
+        style_card(mbar, true);
+        lv_obj_set_style_pad_ver(mbar, 10, 0);
+        lv_obj_set_style_pad_hor(mbar, 14, 0);
+        lv_obj_set_flex_align(mbar, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        // Do NOT bubble clicks from the media bar to ambient->Home!
+        lv_obj_set_event_bubble(mbar, false);
+
+        lv_obj_t *meta_btn = lv_button_create(mbar);
+        clear_box(meta_btn);
+        lv_obj_set_flex_grow(meta_btn, 1);
+        lv_obj_set_height(meta_btn, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(meta_btn, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_row(meta_btn, 2, 0);
+        lv_obj_set_style_shadow_width(meta_btn, 0, 0);
+        lv_obj_add_event_cb(meta_btn, open_media_dialog_cb, LV_EVENT_CLICKED,
+                            reinterpret_cast<void *>(static_cast<uintptr_t>((0xFEu << 2) | static_cast<unsigned>(MediaDialog::Source))));
+
+        lv_obj_t *t_lbl = text(meta_btn, am.title[0] ? am.title : am.base.name, &ui_font_16, col_text);
+        lv_obj_set_width(t_lbl, LV_PCT(100));
+        lv_label_set_long_mode(t_lbl, LV_LABEL_LONG_DOT);
+        char sub_m[208];
+        if (am.artist[0]) std::snprintf(sub_m, sizeof(sub_m), "%s · %s", am.artist, am.base.name);
+        else std::snprintf(sub_m, sizeof(sub_m), "%s · %s", playing ? "Speelt af" : "Gepauzeerd", am.base.name);
+        lv_obj_t *s_lbl = text(meta_btn, sub_m, &ui_font_14, col_accent);
+        lv_obj_set_width(s_lbl, LV_PCT(100));
+        lv_label_set_long_mode(s_lbl, LV_LABEL_LONG_DOT);
+
+        lv_obj_t *btns = row(mbar, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 6);
+        lv_obj_t *b_prev = button(btns, LV_SYMBOL_PREV, active_media_action, const_cast<char *>("media_previous_track"), false);
+        lv_obj_t *b_pp = button(btns, playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY, active_media_action, const_cast<char *>("media_play_pause"), true);
+        lv_obj_t *b_next = button(btns, LV_SYMBOL_NEXT, active_media_action, const_cast<char *>("media_next_track"), false);
+        lv_obj_t *b_stop = button(btns, LV_SYMBOL_STOP, active_media_action, const_cast<char *>("media_stop"), false);
+        lv_obj_t *b_cast = button(btns, LV_SYMBOL_WIFI, open_media_dialog_cb,
+                                  reinterpret_cast<void *>(static_cast<uintptr_t>((0xFEu << 2) | static_cast<unsigned>(MediaDialog::Cast))), false);
+        lv_obj_t *b_vol = button(btns, LV_SYMBOL_VOLUME_MAX, open_media_dialog_cb,
+                                 reinterpret_cast<void *>(static_cast<uintptr_t>((0xFEu << 2) | static_cast<unsigned>(MediaDialog::Volume))), false);
+        lv_obj_t *const mbs[] = {b_prev, b_pp, b_next, b_stop, b_cast, b_vol};
+        for (lv_obj_t *mb : mbs) lv_obj_set_size(mb, 44, 42);
     }
 
     char footer_line[160];
@@ -1987,7 +2579,10 @@ void placeholder(lv_obj_t *body) {
     lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100), 16);
     lv_obj_set_style_pad_all(content, 24, 0);
     lv_obj_set_scrollable(content, true);
-    text(content, page_title(current), &ui_font_28, col_text);
+    lv_obj_t *hrow = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
+    lv_obj_set_flex_align(hrow, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    moon_button(hrow);
+    text(hrow, page_title(current), &ui_font_28, col_text);
     if (current != Page::More) {
         text(content, "Deze pagina volgt in een volgende fase.", &ui_font_16, col_muted);
         return;
@@ -2053,6 +2648,7 @@ void placeholder(lv_obj_t *body) {
 }
 
 void render() {
+    flow_dot_count = 0;
     lv_obj_clean(root);
     status_label = nullptr;
     first_field = nullptr;
@@ -2109,12 +2705,18 @@ void render() {
     if (portrait) lv_obj_set_width(body, LV_PCT(100));
     else lv_obj_set_height(body, LV_PCT(100));
 
-    if (current == Page::Ambient) ambient(body, portrait);
-    else if (current == Page::Home) {
+    if (current == Page::Ambient) {
+        ambient(body, portrait);
+        render_media_dialog();
+    } else if (current == Page::Home) {
         home(body, portrait);
         render_light_dialog();
+        render_media_dialog();
     } else if (current == Page::Energy) {
         energy_page(body, portrait);
+    } else if (current == Page::Media) {
+        media_page(body, portrait);
+        render_media_dialog();
     } else {
         placeholder(body);
     }
@@ -2141,7 +2743,7 @@ void ui_timer(lv_timer_t *) {
          (snapshot.stage == PanelStage::ProfileSelect ||
           (snapshot.stage == PanelStage::Ready &&
            (current == Page::Ambient || current == Page::Home ||
-            current == Page::Energy || current == Page::More))));
+            current == Page::Energy || current == Page::Media || current == Page::More))));
 
     if (needs_render) {
         if (slider_dragging) {
@@ -2157,6 +2759,7 @@ void ui_timer(lv_timer_t *) {
 
     if (snapshot.stage != PanelStage::Ready) return;
     if (current != Page::Ambient && !dialog_light_id[0] &&
+        active_media_dialog == MediaDialog::None &&
         idle_expired(lv_tick_get(), last_touch, idle_ms)) {
         current = Page::Ambient;
         if (energy_period_idx > 1) {
@@ -2188,4 +2791,5 @@ void ui_init() {
     wizard_seen = snapshot.stage != PanelStage::Ready;
     render();
     lv_timer_create(ui_timer, 300, nullptr);
+    lv_timer_create(flow_anim_timer, 45, nullptr);
 }

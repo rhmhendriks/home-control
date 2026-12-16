@@ -14,3 +14,5 @@ bool panel_parse_profiles(const char *body, char *session, size_t capacity, Pane
 bool panel_parse_token(const char *body, char *token, size_t capacity);
 /** Decode the allowlisted dashboard payload into a PanelSnapshot. */
 bool panel_parse_dashboard(const char *body, PanelSnapshot &out);
+/** Decode a Radio Browser or Spotify media catalog payload into a PanelSnapshot. */
+bool panel_parse_media_catalog(const char *body, PanelSnapshot &out);
