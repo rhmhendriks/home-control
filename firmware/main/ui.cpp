@@ -81,16 +81,17 @@ const lv_buttonmatrix_ctrl_t ip_kb_ctrl[] = {
 };
 
 // Custom Pairing Code keypad containing all 32 valid unambiguous code characters (LV_KEYBOARD_MODE_USER_2)
+// Alphabet: ABCDEFGHJKLMNPQRSTUVWXYZ23456789 (excludes only ambiguous 0, 1, I, O)
 const char *const code_kb_map[] = {
     "2", "3", "4", "5", "6", "7", "8", "9", LV_SYMBOL_BACKSPACE, "\n",
     "Q", "W", "E", "R", "T", "Y", "U", "P", "\n",
-    "A", "S", "D", "F", "G", "H", "J", "K", "\n",
+    "A", "S", "D", "F", "G", "H", "J", "K", "L", "\n",
     "Z", "X", "C", "V", "B", "N", "M", ""
 };
 const lv_buttonmatrix_ctrl_t code_kb_ctrl[] = {
     k1, k1, k1, k1, k1, k1, k1, k1, k2,
     k1, k1, k1, k1, k1, k1, k1, k1,
-    k1, k1, k1, k1, k1, k1, k1, k1,
+    k1, k1, k1, k1, k1, k1, k1, k1, k1,
     k1, k1, k1, k1, k1, k1, k1
 };
 
