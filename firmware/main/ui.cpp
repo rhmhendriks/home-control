@@ -568,12 +568,13 @@ void wizard() {
         lv_obj_t *top = lv_obj_create(content);
         clear_box(top);
         lv_obj_set_width(top, LV_PCT(100));
-        lv_obj_set_height(top, portrait ? 380 : 285);
+        lv_obj_set_flex_grow(top, 1);
         lv_obj_set_flex_flow(top, portrait ? LV_FLEX_FLOW_COLUMN : LV_FLEX_FLOW_ROW);
-        lv_obj_set_style_pad_gap(top, 16, 0);
+        lv_obj_set_style_pad_gap(top, 14, 0);
 
         lv_obj_t *net_pane = column(top, portrait ? LV_PCT(100) : LV_PCT(50),
-                                    portrait ? 190 : LV_PCT(100), 8);
+                                    portrait ? 0 : LV_PCT(100), 8);
+        if (portrait) lv_obj_set_flex_grow(net_pane, 1);
         lv_obj_t *net_head = row(net_pane, LV_PCT(100), LV_SIZE_CONTENT, 8);
         lv_obj_set_flex_align(net_head, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         text(net_head, "Beschikbare netwerken (2,4 GHz)", &ui_font_16, col_text);
@@ -601,11 +602,13 @@ void wizard() {
         lv_obj_set_width(connect_btn, LV_PCT(100));
 
         keyboard = lv_keyboard_create(content);
-        lv_obj_set_width(keyboard, LV_PCT(100));
-        lv_obj_set_flex_grow(keyboard, 1);
+        lv_obj_set_size(keyboard, LV_PCT(100), portrait ? 380 : 270);
         lv_obj_set_style_bg_color(keyboard, lv_color_hex(0x16181D), 0);
+        lv_obj_set_style_text_font(keyboard, &ui_font_20, LV_PART_ITEMS);
         lv_keyboard_set_textarea(keyboard, selected_ssid[0] ? secret_field : first_field);
     } else if (login) {
+        const bool portrait = lv_display_get_horizontal_resolution(nullptr) <
+                              lv_display_get_vertical_resolution(nullptr);
         lv_obj_t *hint = text(
             content,
             "Ga in HA naar Instellingen > Apparaten & diensten > Home Control Center > Configureren > Koppelcode aanmaken.",
@@ -613,24 +616,23 @@ void wizard() {
         lv_obj_set_width(hint, LV_PCT(100));
         lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
 
-        lv_obj_t *form = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
-        lv_obj_t *left = column(form, 0, LV_SIZE_CONTENT, 8);
-        lv_obj_set_flex_grow(left, 1);
-        first_field = input_field(left, "https://192.168.1.10:8123 of http://...",
+        lv_obj_t *form = column(content, LV_PCT(100), 0, 12);
+        lv_obj_set_flex_grow(form, 1);
+        first_field = input_field(form, "https://192.168.1.10:8123 of http://...",
                                   snapshot.origin, false, focus_field);
-        secret_field = input_field(left, "Eenmalige koppelcode (XXXX-XXXX)",
+        secret_field = input_field(form, "Eenmalige koppelcode (XXXX-XXXX)",
                                    nullptr, false, focus_field);
 
-        lv_obj_t *actions = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
+        lv_obj_t *actions = row(form, LV_PCT(100), LV_SIZE_CONTENT, 12);
         lv_obj_t *back = button(actions, "Terug", wizard_back, nullptr, false);
         lv_obj_set_width(back, 160);
         lv_obj_t *next = button(actions, "Koppelen met HA", submit_setup);
         lv_obj_set_flex_grow(next, 1);
 
         keyboard = lv_keyboard_create(content);
-        lv_obj_set_width(keyboard, LV_PCT(100));
-        lv_obj_set_flex_grow(keyboard, 1);
+        lv_obj_set_size(keyboard, LV_PCT(100), portrait ? 380 : 270);
         lv_obj_set_style_bg_color(keyboard, lv_color_hex(0x16181D), 0);
+        lv_obj_set_style_text_font(keyboard, &ui_font_20, LV_PART_ITEMS);
         lv_keyboard_set_textarea(keyboard, first_field);
     } else if (profiles) {
         lv_obj_t *list = column(content, LV_PCT(100), 0, 12);
