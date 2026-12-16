@@ -1,4 +1,5 @@
 #include "ui.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "lvgl.h"
 #include "navigation.h"
@@ -34,8 +35,9 @@ constexpr struct {
 Page current = Page::Ambient;
 uint32_t last_touch;
 lv_obj_t *root;
-// Static snapshot avoids putting large structs on the LVGL task stack.
-PanelSnapshot snapshot{};
+// Snapshot lives in PSRAM to keep internal SRAM free for DMA, Wi-Fi, and LVGL.
+PanelSnapshot *snapshot_ptr;
+#define snapshot (*snapshot_ptr)
 bool snapshot_valid;
 bool wizard_seen;
 bool reset_confirm;
@@ -1626,6 +1628,12 @@ void ui_timer(lv_timer_t *) {
 } // namespace
 
 void ui_init() {
+    snapshot_ptr = static_cast<PanelSnapshot *>(
+        heap_caps_calloc(1, sizeof(PanelSnapshot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!snapshot_ptr) {
+        ESP_LOGE("ui", "event=ui_psram_alloc_failed");
+        return;
+    }
     root = lv_screen_active();
     lv_obj_set_style_bg_color(root, lv_color_hex(col_bg), 0);
     lv_obj_set_style_pad_all(root, 0, 0);

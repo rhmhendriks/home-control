@@ -4,6 +4,7 @@
 #include "panel_storage.h"
 
 #include "cJSON.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -43,11 +44,14 @@ struct Command {
 
 SemaphoreHandle_t state_mutex;
 QueueHandle_t command_queue;
-PanelSnapshot shared_snapshot{};
-PanelSnapshot scratch_snapshot{};
+PanelSnapshot *shared_snapshot_ptr;
+PanelSnapshot *scratch_snapshot_ptr;
 PanelCredentials active_creds{};
 char pending_session[97]{};
-char http_buffer[response_capacity]{};
+char *http_buffer;
+
+#define shared_snapshot (*shared_snapshot_ptr)
+#define scratch_snapshot (*scratch_snapshot_ptr)
 
 /** Copy a bounded C-string into a fixed-size character array. */
 template <size_t Size>
@@ -161,7 +165,7 @@ bool fetch_dashboard(bool force_ready) {
         return false;
     }
     const int status = panel_http_request(active_creds.origin, "/api/home_control_center/dashboard",
-                                          nullptr, active_creds.token, http_buffer, sizeof(http_buffer));
+                                          nullptr, active_creds.token, http_buffer, response_capacity);
     if (status == 401) {
         handle_revoked_token();
         return false;
@@ -203,7 +207,7 @@ void execute_action(const char *entity_id, const char *action, int value, const 
     if (!json) return;
 
     const int status = panel_http_request(active_creds.origin, "/api/home_control_center/action",
-                                          json, active_creds.token, http_buffer, sizeof(http_buffer));
+                                          json, active_creds.token, http_buffer, response_capacity);
     cJSON_free(json);
 
     if (status == 401) {
@@ -328,7 +332,7 @@ void handle_submit_login(const Command &cmd) {
 
     char err_detail[112]{};
     const int status = panel_http_request(active_creds.origin, "/api/home_control_center/pair/session",
-                                          payload, nullptr, http_buffer, sizeof(http_buffer),
+                                          payload, nullptr, http_buffer, response_capacity,
                                           err_detail, sizeof(err_detail));
     mbedtls_platform_zeroize(payload, sizeof(payload));
 
@@ -390,7 +394,7 @@ void handle_choose_profile(const Command &cmd) {
     }
 
     const int status = panel_http_request(active_creds.origin, "/api/home_control_center/pair/claim",
-                                          json, nullptr, http_buffer, sizeof(http_buffer));
+                                          json, nullptr, http_buffer, response_capacity);
     mbedtls_platform_zeroize(json, std::strlen(json));
     cJSON_free(json);
 
@@ -535,6 +539,17 @@ bool enqueue(Command &cmd) {
 
 bool panel_service_start() {
     if (state_mutex) return true;
+    // Place large snapshot and HTTP buffers in 32 MiB PSRAM to preserve internal DMA SRAM.
+    shared_snapshot_ptr = static_cast<PanelSnapshot *>(
+        heap_caps_calloc(1, sizeof(PanelSnapshot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    scratch_snapshot_ptr = static_cast<PanelSnapshot *>(
+        heap_caps_calloc(1, sizeof(PanelSnapshot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    http_buffer = static_cast<char *>(
+        heap_caps_calloc(1, response_capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!shared_snapshot_ptr || !scratch_snapshot_ptr || !http_buffer) {
+        ESP_LOGE(tag, "event=psram_alloc_failed");
+        return false;
+    }
     state_mutex = xSemaphoreCreateMutex();
     command_queue = xQueueCreate(8, sizeof(Command));
     if (!state_mutex || !command_queue) return false;
