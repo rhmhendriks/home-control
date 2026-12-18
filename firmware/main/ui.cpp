@@ -1055,6 +1055,20 @@ void select_idle_timeout(lv_event_t *event) {
     last_touch = lv_tick_get();
 }
 
+/** Ask Home Assistant to check GitHub Releases for a newer firmware version. */
+void check_ota_cb(lv_event_t *) {
+    if (status_label) lv_label_set_text(status_label, "Controleren op firmware-updates...");
+    panel_check_ota();
+    last_touch = lv_tick_get();
+}
+
+/** Start a verified wireless OTA firmware update via Home Assistant from the display. */
+void start_ota_cb(lv_event_t *) {
+    if (status_label) lv_label_set_text(status_label, "Firmware-update aanvragen bij Home Assistant...");
+    panel_start_ota();
+    last_touch = lv_tick_get();
+}
+
 /** Require two deliberate taps before erasing local pairing configuration. */
 void reset_setup(lv_event_t *) {
     if (!reset_confirm) {
@@ -3237,6 +3251,37 @@ void placeholder(lv_obj_t *body) {
                                reinterpret_cast<void *>(static_cast<uintptr_t>(sec)), active);
         lv_obj_set_width(btn, LV_SIZE_CONTENT);
         lv_obj_set_style_pad_hor(btn, 20, 0);
+    }
+
+    // Firmware & wireless OTA update card (check & start updates directly from the screen).
+    lv_obj_t *ota_card = column(content, LV_PCT(100), LV_SIZE_CONTENT, 10);
+    style_card(ota_card, snapshot.ota_update_available);
+    text(ota_card, "Firmware & Draadloze updates (OTA)", &ui_font_20, col_accent);
+    char ota_line[160];
+    if (snapshot.ota_update_available && snapshot.ota_latest_version[0]) {
+        std::snprintf(ota_line, sizeof(ota_line), "Geïnstalleerd: %s  ·  Nieuwe versie beschikbaar: %s",
+                      PANEL_FW_VERSION, snapshot.ota_latest_version);
+    } else if (snapshot.ota_latest_version[0]) {
+        std::snprintf(ota_line, sizeof(ota_line), "Geïnstalleerd: %s  ·  Laatste op GitHub: %s (up-to-date)",
+                      PANEL_FW_VERSION, snapshot.ota_latest_version);
+    } else {
+        std::snprintf(ota_line, sizeof(ota_line), "Geïnstalleerd: %s  ·  Dual-OTA met automatische rollback actief",
+                      PANEL_FW_VERSION);
+    }
+    text(ota_card, ota_line, &ui_font_14, snapshot.ota_update_available ? col_text : col_muted);
+    if (snapshot.ota_message[0] && !snapshot.ota_active) {
+        text(ota_card, snapshot.ota_message, &ui_font_14, col_warn_text);
+    }
+    lv_obj_t *ota_row = row(ota_card, LV_PCT(100), LV_SIZE_CONTENT, 10);
+    lv_obj_t *chk_btn = button(ota_row, "Controleer op updates", check_ota_cb, nullptr, false);
+    lv_obj_set_width(chk_btn, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_hor(chk_btn, 18, 0);
+    if (snapshot.ota_update_available && snapshot.ota_latest_version[0]) {
+        char upd_lbl[64];
+        std::snprintf(upd_lbl, sizeof(upd_lbl), "Update naar %s installeren", snapshot.ota_latest_version);
+        lv_obj_t *upd_btn = button(ota_row, upd_lbl, start_ota_cb, nullptr, true);
+        lv_obj_set_width(upd_btn, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_hor(upd_btn, 20, 0);
     }
 
     // Pairing info card.

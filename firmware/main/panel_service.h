@@ -197,6 +197,8 @@ struct PanelSnapshot {
     PanelGroup groups[72];
     PanelEnergy energy;
     PanelOtaDirective ota;
+    char ota_latest_version[25];
+    bool ota_update_available;
     bool ota_active;
     uint8_t ota_progress;
     char ota_version[25];
@@ -240,5 +242,9 @@ bool panel_toggle_radio_favorite(const char *media_id, const char *name, const c
 int panel_get_cover_art(const char *art_key, const uint8_t *&pixels_out, uint16_t &width_out, uint16_t &height_out);
 /** Request an immediate dashboard refresh from Home Assistant. */
 bool panel_request_refresh();
+/** Ask Home Assistant to check GitHub Releases for a newer firmware version now. */
+bool panel_check_ota();
+/** Ask Home Assistant to download/verify the latest firmware and start OTA update on this display. */
+bool panel_start_ota();
 /** Forget saved configuration and restart the first-boot wizard. */
 bool panel_reset_setup();

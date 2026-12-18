@@ -498,7 +498,15 @@ bool panel_parse_dashboard(const char *body, PanelSnapshot &out) {
         }
     }
 
-    // Optional OTA update directive from Home Assistant.
+    // Optional OTA availability summary + active OTA directive from Home Assistant.
+    out.ota_latest_version[0] = '\0';
+    out.ota_update_available = false;
+    const cJSON *ota_avail = cJSON_GetObjectItemCaseSensitive(root.get(), "ota_available");
+    if (cJSON_IsObject(ota_avail)) {
+        text(out.ota_latest_version, value(ota_avail, "latest"));
+        out.ota_update_available = flag(ota_avail, "has_update");
+    }
+
     out.ota = {};
     const cJSON *ota = cJSON_GetObjectItemCaseSensitive(root.get(), "ota");
     if (cJSON_IsObject(ota)) {

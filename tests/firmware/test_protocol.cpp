@@ -161,6 +161,7 @@ int main() {
                 {"id": "sensor.cost", "name": "Kosten", "state": "12.67", "unit": "€", "scope": "day", "numeric": 12.67, "goal": 20.0, "progress": 63, "color": "#E2E8F0"}
             ]
         },
+        "ota_available": {"latest": "v0.2.1", "has_update": true},
         "ota": {
             "version": "v0.2.1",
             "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -177,6 +178,7 @@ int main() {
     assert(snap.energy.solar_ring.enabled && snap.energy.solar_ring.progress == 70 && snap.energy.solar_ring.color == 0xF59E0B);
     assert(snap.energy.ring_count == 2 && snap.energy.rings[0].progress == 63 && snap.energy.rings[1].color == 0xF43F5E);
     assert(snap.energy.bar_count == 1 && snap.energy.bars[0].progress == 63);
+    assert(snap.ota_update_available && std::strcmp(snap.ota_latest_version, "v0.2.1") == 0);
     assert(snap.ota.pending && std::strcmp(snap.ota.version, "v0.2.1") == 0 && snap.ota.size == 2050000);
     return 0;
 }

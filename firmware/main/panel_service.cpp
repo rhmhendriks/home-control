@@ -39,6 +39,8 @@ enum class CommandType : uint8_t {
     PlayMedia,
     ToggleRadioFav,
     Refresh,
+    CheckOta,
+    StartOta,
     ResetSetup,
 };
 
@@ -178,7 +180,9 @@ bool dashboard_matches(const PanelSnapshot &current, const PanelSnapshot &parsed
         current.has_media_player != parsed.has_media_player ||
         current.entity_count != parsed.entity_count ||
         current.brightness_pct != parsed.brightness_pct ||
-        current.idle_timeout_s != parsed.idle_timeout_s) {
+        current.idle_timeout_s != parsed.idle_timeout_s ||
+        current.ota_update_available != parsed.ota_update_available ||
+        std::strcmp(current.ota_latest_version, parsed.ota_latest_version) != 0) {
         return false;
     }
     if (std::strcmp(current.display_name, parsed.display_name) != 0 ||
@@ -258,6 +262,8 @@ void apply_dashboard(const PanelSnapshot &parsed, bool force_ready) {
         shared_snapshot.groups[i] = parsed.groups[i];
     }
     shared_snapshot.energy = parsed.energy;
+    copy_str(shared_snapshot.ota_latest_version, parsed.ota_latest_version);
+    shared_snapshot.ota_update_available = parsed.ota_update_available;
     bool need_rotation_reboot = false;
     int next_rotation = shared_snapshot.rotation_degrees;
     uint8_t next_brightness = shared_snapshot.brightness_pct;
@@ -432,6 +438,10 @@ void execute_action(const char *entity_id, const char *action, int value, const 
     if (panel_parse_dashboard(http_buffer, scratch_snapshot)) {
         apply_dashboard(scratch_snapshot, false);
         ESP_LOGI(tag, "event=action_confirmed entity=%s action=%s", entity_id, action);
+        if (scratch_snapshot.ota.pending) {
+            const PanelOtaDirective pending_copy = scratch_snapshot.ota;
+            run_ota_directive(pending_copy);
+        }
     }
 }
 
@@ -998,6 +1008,15 @@ void worker_task(void *) {
                 fetch_dashboard(false);
                 next_poll_us = esp_timer_get_time() + poll_interval_us;
                 break;
+            case CommandType::CheckOta:
+                execute_action("ota", "check_ota", -1);
+                next_poll_us = esp_timer_get_time() + poll_interval_us;
+                break;
+            case CommandType::StartOta:
+                last_failed_ota_sha[0] = '\0';
+                execute_action("ota", "start_ota", -1);
+                next_poll_us = esp_timer_get_time() + poll_interval_us;
+                break;
             case CommandType::ResetSetup:
                 handle_reset_setup();
                 handle_scan_wifi();
@@ -1265,6 +1284,18 @@ int panel_get_cover_art(const char *art_key, const uint8_t *&pixels_out, uint16_
 bool panel_request_refresh() {
     Command cmd{};
     cmd.type = CommandType::Refresh;
+    return enqueue(cmd);
+}
+
+bool panel_check_ota() {
+    Command cmd{};
+    cmd.type = CommandType::CheckOta;
+    return enqueue(cmd);
+}
+
+bool panel_start_ota() {
+    Command cmd{};
+    cmd.type = CommandType::StartOta;
     return enqueue(cmd);
 }
 
