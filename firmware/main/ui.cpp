@@ -59,6 +59,8 @@ int radio_filter = 0;      // 0 = Favorieten (tiles), 1 = Zenders (all country s
 int radio_country_idx = 0; // 0=NL, 1=BE, 2=DE, 3=GB, 4=US, 5=FR, 6=POPULAR
 int media_page_num = 1;    // 1-based server-side API page
 char media_search_buf[65]{};
+int selected_floor_idx = -1; // -1 = graphical floor picker
+char selected_room_id[65]{};
 bool media_search_kb_open;
 lv_obj_t *media_search_field;
 bool media_catalog_requested;
@@ -163,6 +165,11 @@ void select_page(lv_event_t *event) {
     media_search_kb_open = false;
     current = static_cast<Page>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
     if (current == Page::Media) ensure_media_catalog(false);
+    if (current == Page::Rooms) {
+        selected_floor_idx = -1;
+        selected_room_id[0] = '\0';
+        panel_fetch_rooms();
+    }
     ESP_LOGI("ui", "event=navigate page=%s", page_title(current));
     render();
 }
@@ -532,11 +539,59 @@ void choose_profile(lv_event_t *event) {
     last_touch = lv_tick_get();
 }
 
+/** Return true when the user is viewing a specific room's controls on the Kamers page. */
+bool in_room_detail_context() {
+    return current == Page::Rooms && selected_room_id[0] &&
+           snapshot.room_view.loaded &&
+           std::strcmp(snapshot.room_view.area_id, selected_room_id) == 0;
+}
+
+/** Return the active entity array (either Home profile or selected Kamers room). */
+const PanelEntity *active_entities(size_t &count_out, const PanelGroup *&groups_out) {
+    if (in_room_detail_context()) {
+        count_out = snapshot.room_view.entity_count < 48 ? snapshot.room_view.entity_count : 48;
+        groups_out = snapshot.room_view.groups;
+        return snapshot.room_view.entities;
+    }
+    count_out = snapshot.entity_count < 72 ? snapshot.entity_count : 72;
+    groups_out = snapshot.groups;
+    return snapshot.entities;
+}
+
+/** Return the active room's primary media player (either Home profile or selected Kamers room). */
+const PanelMediaPlayer *active_room_media_player() {
+    if (in_room_detail_context()) {
+        return snapshot.room_view.has_media_player ? &snapshot.room_view.media_player : nullptr;
+    }
+    return snapshot.has_media_player ? &snapshot.media_player : nullptr;
+}
+
+/** Dispatch an entity action scoped to either the Home profile or the selected Kamers room. */
+void trigger_active_action(const char *entity_id, const char *action, int value = -1) {
+    if (in_room_detail_context()) {
+        panel_trigger_room_action(snapshot.room_view.area_id, entity_id, action, value);
+    } else {
+        panel_trigger_action(entity_id, action, value);
+    }
+}
+
+/** Dispatch an RGB color update scoped to either the Home profile or the selected Kamers room. */
+void trigger_active_rgb(const char *entity_id, uint8_t r, uint8_t g, uint8_t b) {
+    if (in_room_detail_context()) {
+        panel_trigger_room_rgb(snapshot.room_view.area_id, entity_id, r, g, b);
+    } else {
+        panel_trigger_rgb(entity_id, r, g, b);
+    }
+}
+
 /** Toggle a room light or switch via the Home Assistant API. */
 void toggle_entity(lv_event_t *event) {
     const auto index = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
-    if (index < snapshot.entity_count && index < 72) {
-        panel_trigger_action(snapshot.entities[index].id, "toggle");
+    size_t count = 0;
+    const PanelGroup *groups = nullptr;
+    const PanelEntity *ents = active_entities(count, groups);
+    if (index < count) {
+        trigger_active_action(ents[index].id, "toggle");
     }
     last_touch = lv_tick_get();
 }
@@ -544,8 +599,11 @@ void toggle_entity(lv_event_t *event) {
 /** Activate a room scene via Home Assistant. */
 void activate_scene(lv_event_t *event) {
     const auto index = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
-    if (index < snapshot.entity_count && index < 72) {
-        panel_trigger_action(snapshot.entities[index].id, "turn_on");
+    size_t count = 0;
+    const PanelGroup *groups = nullptr;
+    const PanelEntity *ents = active_entities(count, groups);
+    if (index < count) {
+        trigger_active_action(ents[index].id, "turn_on");
     }
     last_touch = lv_tick_get();
 }
@@ -563,9 +621,12 @@ void light_brightness_cb(lv_event_t *event) {
         if (val_lbl) lv_label_set_text_fmt(val_lbl, "%d%%", static_cast<int>(lv_slider_get_value(slider)));
     } else if (code == LV_EVENT_RELEASED) {
         slider_dragging = false;
-        if (index < snapshot.entity_count && index < 72) {
-            panel_trigger_action(snapshot.entities[index].id, "set_brightness",
-                                 static_cast<int>(lv_slider_get_value(slider)));
+        size_t count = 0;
+        const PanelGroup *groups = nullptr;
+        const PanelEntity *ents = active_entities(count, groups);
+        if (index < count) {
+            trigger_active_action(ents[index].id, "set_brightness",
+                                  static_cast<int>(lv_slider_get_value(slider)));
         }
         if (pending_rerender) {
             pending_rerender = false;
@@ -588,9 +649,12 @@ void light_kelvin_cb(lv_event_t *event) {
         if (val_lbl) lv_label_set_text_fmt(val_lbl, "%d K", static_cast<int>(lv_slider_get_value(slider)));
     } else if (code == LV_EVENT_RELEASED) {
         slider_dragging = false;
-        if (index < snapshot.entity_count && index < 72) {
-            panel_trigger_action(snapshot.entities[index].id, "set_kelvin",
-                                 static_cast<int>(lv_slider_get_value(slider)));
+        size_t count = 0;
+        const PanelGroup *groups = nullptr;
+        const PanelEntity *ents = active_entities(count, groups);
+        if (index < count) {
+            trigger_active_action(ents[index].id, "set_kelvin",
+                                  static_cast<int>(lv_slider_get_value(slider)));
         }
         if (pending_rerender) {
             pending_rerender = false;
@@ -606,7 +670,7 @@ void light_color_cb(lv_event_t *event) {
     if (dialog_light_id[0] && preset_idx < sizeof(color_presets) / sizeof(*color_presets)) {
         const auto &c = color_presets[preset_idx];
         dialog_color_mode = true;
-        panel_trigger_rgb(dialog_light_id, c.r, c.g, c.b);
+        trigger_active_rgb(dialog_light_id, c.r, c.g, c.b);
     }
     last_touch = lv_tick_get();
 }
@@ -614,8 +678,11 @@ void light_color_cb(lv_event_t *event) {
 /** Open the advanced light settings popup for a CT/RGB-capable light. */
 void open_light_dialog(lv_event_t *event) {
     const auto index = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
-    if (index < snapshot.entity_count && index < 72) {
-        const PanelEntity &e = snapshot.entities[index];
+    size_t count = 0;
+    const PanelGroup *groups = nullptr;
+    const PanelEntity *ents = active_entities(count, groups);
+    if (index < count) {
+        const PanelEntity &e = ents[index];
         std::snprintf(dialog_light_id, sizeof(dialog_light_id), "%s", e.id);
         dialog_color_mode = (e.light_caps & LIGHT_CAP_COLOR) &&
                             (!(e.light_caps & LIGHT_CAP_CT) || e.color_active);
@@ -697,7 +764,8 @@ void media_volume_cb(lv_event_t *event) {
     const lv_event_code_t code = lv_event_get_code(event);
     auto *slider = static_cast<lv_obj_t *>(lv_event_get_target(event));
     const char *pid = static_cast<const char *>(lv_event_get_user_data(event));
-    if (!pid || !pid[0]) pid = snapshot.has_media_player ? snapshot.media_player.base.id : "";
+    const PanelMediaPlayer *rmp = active_room_media_player();
+    if (!pid || !pid[0]) pid = rmp ? rmp->base.id : "";
     if (code == LV_EVENT_PRESSED) {
         slider_dragging = true;
     } else if (code == LV_EVENT_VALUE_CHANGED) {
@@ -707,7 +775,7 @@ void media_volume_cb(lv_event_t *event) {
     } else if (code == LV_EVENT_RELEASED) {
         slider_dragging = false;
         if (pid[0]) {
-            panel_trigger_action(pid, "volume_set", static_cast<int>(lv_slider_get_value(slider)));
+            trigger_active_action(pid, "volume_set", static_cast<int>(lv_slider_get_value(slider)));
         }
         if (pending_rerender) {
             pending_rerender = false;
@@ -717,11 +785,12 @@ void media_volume_cb(lv_event_t *event) {
     last_touch = lv_tick_get();
 }
 
-/** Trigger an action on the configured default media player. */
+/** Trigger an action on the active room's primary media player. */
 void media_action(lv_event_t *event) {
     const char *action = static_cast<const char *>(lv_event_get_user_data(event));
-    if (snapshot.has_media_player && action) {
-        panel_trigger_action(snapshot.media_player.base.id, action);
+    const PanelMediaPlayer *rmp = active_room_media_player();
+    if (rmp && action) {
+        trigger_active_action(rmp->base.id, action);
     }
     last_touch = lv_tick_get();
 }
@@ -759,8 +828,8 @@ void open_media_dialog_cb(lv_event_t *event) {
         pid = resolved_media_player_id();
     } else if (slot < snapshot.media_player_count && slot < 16) {
         pid = snapshot.media_players[slot].base.id;
-    } else if (snapshot.has_media_player) {
-        pid = snapshot.media_player.base.id;
+    } else if (const PanelMediaPlayer *rmp = active_room_media_player()) {
+        pid = rmp->base.id;
     }
     if (!pid[0]) return;
     std::snprintf(media_dialog_player_id, sizeof(media_dialog_player_id), "%s", pid);
@@ -1338,9 +1407,12 @@ void wizard() {
 
 /** Render capability-aware Light tiles matching prototype/app.js lightTile(). */
 void light_section(lv_obj_t *parent, bool portrait) {
+    size_t total = 0;
+    const PanelGroup *groups = nullptr;
+    const PanelEntity *ents = active_entities(total, groups);
     size_t count = 0;
-    for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
-        if (snapshot.groups[i] == PanelGroup::Light) ++count;
+    for (size_t i = 0; i < total; ++i) {
+        if (groups[i] == PanelGroup::Light) ++count;
     }
     text(parent, "Licht", &ui_font_20, col_text);
     if (count == 0) {
@@ -1358,9 +1430,9 @@ void light_section(lv_obj_t *parent, bool portrait) {
     lv_obj_set_style_pad_column(grid, 10, 0);
 
     const int tile_pct = portrait ? 48 : 31;
-    for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
-        if (snapshot.groups[i] != PanelGroup::Light) continue;
-        const PanelEntity &e = snapshot.entities[i];
+    for (size_t i = 0; i < total; ++i) {
+        if (groups[i] != PanelGroup::Light) continue;
+        const PanelEntity &e = ents[i];
         const bool is_on = std::strcmp(e.state, "on") == 0;
         const bool can_dim = (e.light_caps & LIGHT_CAP_DIM) != 0;
         const bool can_ct = (e.light_caps & LIGHT_CAP_CT) != 0;
@@ -1441,9 +1513,12 @@ void light_section(lv_obj_t *parent, bool portrait) {
 
 /** Render Switch tiles (with circular power button) or read-only Device tiles. */
 void entity_section(lv_obj_t *parent, const char *heading, PanelGroup group, bool is_switch, bool portrait) {
+    size_t total = 0;
+    const PanelGroup *groups = nullptr;
+    const PanelEntity *ents = active_entities(total, groups);
     size_t count = 0;
-    for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
-        if (snapshot.groups[i] == group) ++count;
+    for (size_t i = 0; i < total; ++i) {
+        if (groups[i] == group) ++count;
     }
     if (count == 0) return;
 
@@ -1458,9 +1533,9 @@ void entity_section(lv_obj_t *parent, const char *heading, PanelGroup group, boo
     lv_obj_set_style_pad_column(grid, 10, 0);
 
     const int tile_pct = portrait ? 48 : 31;
-    for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
-        if (snapshot.groups[i] != group) continue;
-        const PanelEntity &e = snapshot.entities[i];
+    for (size_t i = 0; i < total; ++i) {
+        if (groups[i] != group) continue;
+        const PanelEntity &e = ents[i];
         const bool is_on = std::strcmp(e.state, "on") == 0;
         const bool unavailable = (e.state[0] == '\0');
 
@@ -1491,20 +1566,23 @@ void entity_section(lv_obj_t *parent, const char *heading, PanelGroup group, boo
 /** Render the modal Light settings dialog (brightness, Wit/Kleur tabs, per-entity Kelvin, RGB swatches). */
 void render_light_dialog() {
     if (!dialog_light_id[0]) return;
-    size_t idx = 72;
-    for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
-        if (snapshot.groups[i] == PanelGroup::Light &&
-            std::strcmp(snapshot.entities[i].id, dialog_light_id) == 0) {
+    size_t total = 0;
+    const PanelGroup *groups = nullptr;
+    const PanelEntity *ents = active_entities(total, groups);
+    size_t idx = total;
+    for (size_t i = 0; i < total; ++i) {
+        if (groups[i] == PanelGroup::Light &&
+            std::strcmp(ents[i].id, dialog_light_id) == 0) {
             idx = i;
             break;
         }
     }
-    if (idx >= 72) {
+    if (idx >= total) {
         dialog_light_id[0] = '\0';
         return;
     }
 
-    const PanelEntity &e = snapshot.entities[idx];
+    const PanelEntity &e = ents[idx];
     const bool is_on = std::strcmp(e.state, "on") == 0;
     const bool can_dim = (e.light_caps & LIGHT_CAP_DIM) != 0;
     const bool can_ct = (e.light_caps & LIGHT_CAP_CT) != 0;
@@ -1618,6 +1696,138 @@ void render_light_dialog() {
     lv_obj_set_width(done, LV_PCT(100));
 }
 
+/** Replace '.' decimal separators with Dutch ',' in formatted numeric strings. */
+void to_dutch_decimal(char *s) {
+    for (; *s; ++s) {
+        if (*s == '.') *s = ',';
+    }
+}
+
+/** Render the shared room body (widgets, room media player, scenes, lights, switches, devices) for Home and Kamers. */
+void render_room_body(lv_obj_t *content, bool portrait) {
+    size_t total = 0;
+    const PanelGroup *groups = nullptr;
+    const PanelEntity *ents = active_entities(total, groups);
+
+    // Top widgets strip (e.g. room temperature, humidity).
+    size_t widget_count = 0;
+    for (size_t i = 0; i < total; ++i) {
+        if (groups[i] == PanelGroup::Widget) ++widget_count;
+    }
+    if (widget_count > 0) {
+        lv_obj_t *widgets = lv_obj_create(content);
+        clear_box(widgets);
+        lv_obj_set_width(widgets, LV_PCT(100));
+        lv_obj_set_height(widgets, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(widgets, LV_FLEX_FLOW_ROW_WRAP);
+        lv_obj_set_style_pad_row(widgets, 10, 0);
+        lv_obj_set_style_pad_column(widgets, 10, 0);
+
+        for (size_t i = 0; i < total; ++i) {
+            if (groups[i] != PanelGroup::Widget) continue;
+            const PanelEntity &w = ents[i];
+            lv_obj_t *card = column(widgets, portrait ? LV_PCT(48) : 220, LV_SIZE_CONTENT, 4);
+            style_card(card);
+            char val[128];
+            format_state(w, val, sizeof(val));
+            text(card, val, &ui_font_24, col_accent);
+            lv_obj_t *lbl = text(card, w.name, &ui_font_14, col_muted);
+            lv_obj_set_width(lbl, LV_PCT(100));
+            lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
+        }
+    }
+
+    // Room primary media player with cover art, Cast/Source popups, and inline volume slider.
+    if (const PanelMediaPlayer *mp_ptr = active_room_media_player()) {
+        const PanelMediaPlayer &mp = *mp_ptr;
+        const bool playing = std::strcmp(mp.base.state, "playing") == 0;
+        lv_obj_t *card = column(content, LV_PCT(100), LV_SIZE_CONTENT, 10);
+        style_card(card, playing);
+
+        lv_obj_t *mtop = row(card, LV_PCT(100), LV_SIZE_CONTENT, 12);
+        lv_obj_set_flex_align(mtop, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+        render_art_thumb(mtop, mp.art, 56, false);
+
+        lv_obj_t *meta = lv_button_create(mtop);
+        clear_box(meta);
+        lv_obj_set_flex_grow(meta, 1);
+        lv_obj_set_height(meta, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(meta, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_row(meta, 2, 0);
+        lv_obj_set_style_shadow_width(meta, 0, 0);
+        lv_obj_add_event_cb(meta, open_media_dialog_cb, LV_EVENT_CLICKED,
+                            reinterpret_cast<void *>(static_cast<uintptr_t>((0xFFu << 2) | static_cast<unsigned>(MediaDialog::Source))));
+        text(meta, mp.base.name, &ui_font_14, col_accent);
+        char headline[128];
+        if (mp.title[0]) {
+            std::snprintf(headline, sizeof(headline), "%s", mp.title);
+        } else {
+            format_state(mp.base, headline, sizeof(headline));
+        }
+        lv_obj_t *hl = text(meta, headline, &ui_font_20, col_text);
+        lv_obj_set_width(hl, LV_PCT(100));
+        lv_label_set_long_mode(hl, LV_LABEL_LONG_DOT);
+        if (mp.artist[0]) {
+            lv_obj_t *art = text(meta, mp.artist, &ui_font_14, col_muted);
+            lv_obj_set_width(art, LV_PCT(100));
+            lv_label_set_long_mode(art, LV_LABEL_LONG_DOT);
+        }
+
+        lv_obj_t *mbtns = row(mtop, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 8);
+        lv_obj_t *pp = button(mbtns, playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY, media_action,
+                              const_cast<char *>("media_play_pause"), true);
+        lv_obj_set_size(pp, 50, 44);
+        lv_obj_t *cast_b = button(mbtns, LV_SYMBOL_WIFI, open_media_dialog_cb,
+                                  reinterpret_cast<void *>(static_cast<uintptr_t>((0xFFu << 2) | static_cast<unsigned>(MediaDialog::Cast))),
+                                  false);
+        lv_obj_set_size(cast_b, 48, 44);
+
+        if (mp.volume >= 0) {
+            lv_obj_t *vrow = row(card, LV_PCT(100), LV_SIZE_CONTENT, 12);
+            lv_obj_set_flex_align(vrow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            text(vrow, LV_SYMBOL_VOLUME_MAX, &ui_font_16, col_muted);
+            lv_obj_t *vsl = accent_slider(vrow, 0, 100, mp.volume);
+            lv_obj_set_flex_grow(vsl, 1);
+            lv_obj_add_event_cb(vsl, media_volume_cb, LV_EVENT_PRESSED, nullptr);
+            lv_obj_add_event_cb(vsl, media_volume_cb, LV_EVENT_VALUE_CHANGED, nullptr);
+            lv_obj_add_event_cb(vsl, media_volume_cb, LV_EVENT_RELEASED, nullptr);
+            char vbuf[16];
+            std::snprintf(vbuf, sizeof(vbuf), "%d%%", static_cast<int>(mp.volume));
+            text(vrow, vbuf, &ui_font_14, col_muted);
+        }
+    }
+
+    // Room scenes chip row (if any scenes exist in the area).
+    size_t scene_count = 0;
+    for (size_t i = 0; i < total; ++i) {
+        if (groups[i] == PanelGroup::Scene) ++scene_count;
+    }
+    if (scene_count > 0) {
+        text(content, "Scènes", &ui_font_20, col_text);
+        lv_obj_t *chips = lv_obj_create(content);
+        clear_box(chips);
+        lv_obj_set_width(chips, LV_PCT(100));
+        lv_obj_set_height(chips, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(chips, LV_FLEX_FLOW_ROW_WRAP);
+        lv_obj_set_style_pad_row(chips, 8, 0);
+        lv_obj_set_style_pad_column(chips, 8, 0);
+        for (size_t i = 0; i < total; ++i) {
+            if (groups[i] != PanelGroup::Scene) continue;
+            lv_obj_t *chip = button(chips, ents[i].name, activate_scene,
+                                    reinterpret_cast<void *>(i), false);
+            lv_obj_set_width(chip, LV_SIZE_CONTENT);
+            lv_obj_set_height(chip, 42);
+            lv_obj_set_style_pad_hor(chip, 18, 0);
+        }
+    }
+
+    // Separate room categories: Licht (capability-based), Schakelaars, Apparaten.
+    light_section(content, portrait);
+    entity_section(content, "Schakelaars", PanelGroup::Switch, true, portrait);
+    entity_section(content, "Apparaten", PanelGroup::Device, false, portrait);
+}
+
 /** Render the room-scoped Home screen matching prototype/app.js + docs/ONTWERP.md. */
 void home(lv_obj_t *body, bool portrait) {
     lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100), 16);
@@ -1672,130 +1882,323 @@ void home(lv_obj_t *body, bool portrait) {
         lv_label_set_long_mode(wtxt, LV_LABEL_LONG_WRAP);
     }
 
-    // Top widgets strip (e.g. room temperature, humidity).
-    size_t widget_count = 0;
-    for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
-        if (snapshot.groups[i] == PanelGroup::Widget) ++widget_count;
-    }
-    if (widget_count > 0) {
-        lv_obj_t *widgets = lv_obj_create(content);
-        clear_box(widgets);
-        lv_obj_set_width(widgets, LV_PCT(100));
-        lv_obj_set_height(widgets, LV_SIZE_CONTENT);
-        lv_obj_set_flex_flow(widgets, LV_FLEX_FLOW_ROW_WRAP);
-        lv_obj_set_style_pad_row(widgets, 10, 0);
-        lv_obj_set_style_pad_column(widgets, 10, 0);
-
-        for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
-            if (snapshot.groups[i] != PanelGroup::Widget) continue;
-            const PanelEntity &w = snapshot.entities[i];
-            lv_obj_t *card = column(widgets, portrait ? LV_PCT(48) : 220, LV_SIZE_CONTENT, 4);
-            style_card(card);
-            char val[128];
-            format_state(w, val, sizeof(val));
-            text(card, val, &ui_font_24, col_accent);
-            lv_obj_t *lbl = text(card, w.name, &ui_font_14, col_muted);
-            lv_obj_set_width(lbl, LV_PCT(100));
-            lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
-        }
-    }
-
-    // Configured default room media player with inline volume slider.
-    if (snapshot.has_media_player) {
-        const PanelMediaPlayer &mp = snapshot.media_player;
-        const bool playing = std::strcmp(mp.base.state, "playing") == 0;
-        lv_obj_t *card = column(content, LV_PCT(100), LV_SIZE_CONTENT, 10);
-        style_card(card, playing);
-
-        lv_obj_t *mtop = row(card, LV_PCT(100), LV_SIZE_CONTENT, 12);
-        lv_obj_set_flex_align(mtop, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-
-        render_art_thumb(mtop, mp.art, 56, false);
-
-        lv_obj_t *meta = lv_button_create(mtop);
-        clear_box(meta);
-        lv_obj_set_flex_grow(meta, 1);
-        lv_obj_set_height(meta, LV_SIZE_CONTENT);
-        lv_obj_set_flex_flow(meta, LV_FLEX_FLOW_COLUMN);
-        lv_obj_set_style_pad_row(meta, 2, 0);
-        lv_obj_set_style_shadow_width(meta, 0, 0);
-        lv_obj_add_event_cb(meta, open_media_dialog_cb, LV_EVENT_CLICKED,
-                            reinterpret_cast<void *>(static_cast<uintptr_t>((0xFFu << 2) | static_cast<unsigned>(MediaDialog::Source))));
-        text(meta, mp.base.name, &ui_font_14, col_accent);
-        char headline[128];
-        if (mp.title[0]) {
-            std::snprintf(headline, sizeof(headline), "%s", mp.title);
-        } else {
-            format_state(mp.base, headline, sizeof(headline));
-        }
-        lv_obj_t *hl = text(meta, headline, &ui_font_20, col_text);
-        lv_obj_set_width(hl, LV_PCT(100));
-        lv_label_set_long_mode(hl, LV_LABEL_LONG_DOT);
-        if (mp.artist[0]) {
-            lv_obj_t *art = text(meta, mp.artist, &ui_font_14, col_muted);
-            lv_obj_set_width(art, LV_PCT(100));
-            lv_label_set_long_mode(art, LV_LABEL_LONG_DOT);
-        }
-
-        lv_obj_t *mbtns = row(mtop, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 8);
-        lv_obj_t *pp = button(mbtns, playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY, media_action,
-                              const_cast<char *>("media_play_pause"), true);
-        lv_obj_set_size(pp, 50, 44);
-        lv_obj_t *cast_b = button(mbtns, LV_SYMBOL_WIFI, open_media_dialog_cb,
-                                  reinterpret_cast<void *>(static_cast<uintptr_t>((0xFFu << 2) | static_cast<unsigned>(MediaDialog::Cast))),
-                                  false);
-        lv_obj_set_size(cast_b, 48, 44);
-
-        // Inline volume slider matching prototype/app.js room media player
-        if (mp.volume >= 0) {
-            lv_obj_t *vrow = row(card, LV_PCT(100), LV_SIZE_CONTENT, 12);
-            lv_obj_set_flex_align(vrow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-            text(vrow, LV_SYMBOL_VOLUME_MAX, &ui_font_16, col_muted);
-            lv_obj_t *vsl = accent_slider(vrow, 0, 100, mp.volume);
-            lv_obj_set_flex_grow(vsl, 1);
-            lv_obj_add_event_cb(vsl, media_volume_cb, LV_EVENT_PRESSED, nullptr);
-            lv_obj_add_event_cb(vsl, media_volume_cb, LV_EVENT_VALUE_CHANGED, nullptr);
-            lv_obj_add_event_cb(vsl, media_volume_cb, LV_EVENT_RELEASED, nullptr);
-            char vbuf[16];
-            std::snprintf(vbuf, sizeof(vbuf), "%d%%", static_cast<int>(mp.volume));
-            text(vrow, vbuf, &ui_font_14, col_muted);
-        }
-    }
-
-    // Room scenes chip row (if any scenes exist in the area).
-    size_t scene_count = 0;
-    for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
-        if (snapshot.groups[i] == PanelGroup::Scene) ++scene_count;
-    }
-    if (scene_count > 0) {
-        text(content, "Scènes", &ui_font_20, col_text);
-        lv_obj_t *chips = lv_obj_create(content);
-        clear_box(chips);
-        lv_obj_set_width(chips, LV_PCT(100));
-        lv_obj_set_height(chips, LV_SIZE_CONTENT);
-        lv_obj_set_flex_flow(chips, LV_FLEX_FLOW_ROW_WRAP);
-        lv_obj_set_style_pad_row(chips, 8, 0);
-        lv_obj_set_style_pad_column(chips, 8, 0);
-        for (size_t i = 0; i < snapshot.entity_count && i < 72; ++i) {
-            if (snapshot.groups[i] != PanelGroup::Scene) continue;
-            lv_obj_t *chip = button(chips, snapshot.entities[i].name, activate_scene,
-                                    reinterpret_cast<void *>(i), false);
-            lv_obj_set_width(chip, LV_SIZE_CONTENT);
-            lv_obj_set_height(chip, 42);
-            lv_obj_set_style_pad_hor(chip, 18, 0);
-        }
-    }
-
-    // Separate room categories: Licht (capability-based), Schakelaars, Apparaten.
-    light_section(content, portrait);
-    entity_section(content, "Schakelaars", PanelGroup::Switch, true, portrait);
-    entity_section(content, "Apparaten", PanelGroup::Device, false, portrait);
+    render_room_body(content, portrait);
 }
 
-/** Replace '.' decimal separators with Dutch ',' in formatted numeric strings. */
-void to_dutch_decimal(char *s) {
-    for (; *s; ++s) {
-        if (*s == '.') *s = ',';
+/** Kamers page navigation callbacks (floor picker -> room picker -> room controls). */
+void select_floor_cb(lv_event_t *event) {
+    selected_floor_idx = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(event)));
+    selected_room_id[0] = '\0';
+    dialog_light_id[0] = '\0';
+    render();
+    last_touch = lv_tick_get();
+}
+
+void back_to_floors_cb(lv_event_t *) {
+    selected_floor_idx = -1;
+    selected_room_id[0] = '\0';
+    dialog_light_id[0] = '\0';
+    panel_fetch_rooms();
+    render();
+    last_touch = lv_tick_get();
+}
+
+void back_to_floor_rooms_cb(lv_event_t *) {
+    selected_room_id[0] = '\0';
+    dialog_light_id[0] = '\0';
+    panel_fetch_rooms();
+    render();
+    last_touch = lv_tick_get();
+}
+
+void select_room_cb(lv_event_t *event) {
+    const auto packed = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    const size_t fidx = packed >> 8;
+    const size_t ridx = packed & 0xFFu;
+    if (fidx < snapshot.floor_count && fidx < 8 && ridx < snapshot.floors[fidx].room_count && ridx < 12) {
+        std::snprintf(selected_room_id, sizeof(selected_room_id), "%s", snapshot.floors[fidx].rooms[ridx].id);
+        dialog_light_id[0] = '\0';
+        panel_fetch_room(selected_room_id);
+        render();
+    }
+    last_touch = lv_tick_get();
+}
+
+void refresh_rooms_cb(lv_event_t *) {
+    if (selected_room_id[0]) panel_fetch_room(selected_room_id);
+    else panel_fetch_rooms();
+    last_touch = lv_tick_get();
+}
+
+/** Draw the graphical vector house cross-section highlighting the given floor level (matching prototype floorArt). */
+void draw_floor_house(lv_obj_t *parent, int8_t level, bool lights_on) {
+    static constexpr lv_point_precise_t roof_pts[] = {{24, 38}, {90, 6}, {156, 38}};
+    static constexpr lv_point_precise_t wall_pts[] = {{36, 34}, {36, 102}, {144, 102}, {144, 34}};
+    static constexpr lv_point_precise_t div1_pts[] = {{36, 56}, {144, 56}};
+    static constexpr lv_point_precise_t div2_pts[] = {{36, 79}, {144, 79}};
+    static constexpr lv_point_precise_t ground_pts[] = {{14, 102}, {166, 102}};
+
+    lv_obj_t *canvas = lv_obj_create(parent);
+    clear_box(canvas);
+    lv_obj_set_size(canvas, 180, 110);
+    lv_obj_set_event_bubble(canvas, true);
+
+    // Highlighted band for this floor level (0=ground, 1=first, >=2=attic, <0=outside/other).
+    lv_obj_t *band = lv_obj_create(canvas);
+    clear_box(band);
+    const uint32_t hi_col = lights_on ? 0xF59E0B : col_accent;
+    lv_obj_set_style_bg_color(band, lv_color_hex(hi_col), 0);
+    lv_obj_set_style_bg_opa(band, LV_OPA_50, 0);
+    lv_obj_set_style_border_width(band, 1, 0);
+    lv_obj_set_style_border_color(band, lv_color_hex(hi_col), 0);
+    lv_obj_set_style_radius(band, 4, 0);
+    lv_obj_set_event_bubble(band, true);
+    if (level == 0) {
+        lv_obj_set_pos(band, 38, 80);
+        lv_obj_set_size(band, 104, 21);
+    } else if (level == 1) {
+        lv_obj_set_pos(band, 38, 57);
+        lv_obj_set_size(band, 104, 21);
+    } else if (level >= 2) {
+        lv_obj_set_pos(band, 48, 35);
+        lv_obj_set_size(band, 84, 20);
+    } else {
+        lv_obj_set_pos(band, 18, 96);
+        lv_obj_set_size(band, 144, 7);
+    }
+
+    auto stroke_line = [&](const lv_point_precise_t *pts, uint32_t cnt, uint32_t col, int w) {
+        lv_obj_t *l = lv_line_create(canvas);
+        lv_line_set_points(l, pts, cnt);
+        lv_obj_set_style_line_color(l, lv_color_hex(col), 0);
+        lv_obj_set_style_line_width(l, w, 0);
+        lv_obj_set_style_line_rounded(l, true, 0);
+        lv_obj_set_event_bubble(l, true);
+    };
+    stroke_line(wall_pts, 4, 0x82868E, 2);
+    stroke_line(roof_pts, 3, 0x98A0AD, 3);
+    stroke_line(div1_pts, 2, 0x676C75, 1);
+    stroke_line(div2_pts, 2, 0x676C75, 1);
+    stroke_line(ground_pts, 2, 0x676C75, 2);
+
+    // Subtle house windows across the 3 stories.
+    constexpr int win_y[3] = {39, 61, 84};
+    constexpr int win_x[2] = {50, 110};
+    for (int wy : win_y) {
+        for (int wx : win_x) {
+            lv_obj_t *win = lv_obj_create(canvas);
+            clear_box(win);
+            lv_obj_set_pos(win, wx, wy);
+            lv_obj_set_size(win, 20, 12);
+            lv_obj_set_style_bg_color(win, lv_color_hex(0xFFFFFF), 0);
+            lv_obj_set_style_bg_opa(win, LV_OPA_10, 0);
+            lv_obj_set_style_border_width(win, 1, 0);
+            lv_obj_set_style_border_color(win, lv_color_hex(0x80858C), 0);
+            lv_obj_set_style_radius(win, 2, 0);
+            lv_obj_set_event_bubble(win, true);
+        }
+    }
+}
+
+/** Render the Kamers page: graphical Floor picker -> Room picker -> exact Home-style room controls. */
+void rooms_page(lv_obj_t *body, bool portrait) {
+    lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100), 16);
+    lv_obj_set_style_pad_all(content, 24, 0);
+    lv_obj_set_scrollable(content, true);
+
+    // Header: moon button + title + refresh button.
+    lv_obj_t *header = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
+    lv_obj_set_flex_align(header, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t *hleft = row(header, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 12);
+    lv_obj_set_flex_align(hleft, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    moon_button(hleft);
+
+    const bool floor_valid =
+        selected_floor_idx >= 0 && static_cast<size_t>(selected_floor_idx) < snapshot.floor_count;
+
+    char heading[112] = "Kamers.";
+    if (selected_room_id[0] && snapshot.room_view.area_name[0]) {
+        std::snprintf(heading, sizeof(heading), "%s.", snapshot.room_view.area_name);
+    } else if (floor_valid) {
+        std::snprintf(heading, sizeof(heading), "%s.", snapshot.floors[selected_floor_idx].name);
+    }
+    text(hleft, heading, &ui_font_28, col_text);
+
+    lv_obj_t *ref_btn = button(header, LV_SYMBOL_REFRESH, refresh_rooms_cb, nullptr, false);
+    lv_obj_set_size(ref_btn, 44, 40);
+
+    // Breadcrumb navigation chips when inside a floor or room.
+    if (floor_valid || selected_room_id[0]) {
+        lv_obj_t *crumbs = row(content, LV_PCT(100), LV_SIZE_CONTENT, 8);
+        lv_obj_set_flex_align(crumbs, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_t *b_fl = button(crumbs, LV_SYMBOL_LEFT " Verdiepingen", back_to_floors_cb, nullptr, false);
+        lv_obj_set_width(b_fl, LV_SIZE_CONTENT);
+        lv_obj_set_height(b_fl, 40);
+        lv_obj_set_style_pad_hor(b_fl, 16, 0);
+        if (floor_valid) {
+            char fl_lbl[80];
+            if (selected_room_id[0]) {
+                std::snprintf(fl_lbl, sizeof(fl_lbl), LV_SYMBOL_LEFT " %s", snapshot.floors[selected_floor_idx].name);
+            } else {
+                std::snprintf(fl_lbl, sizeof(fl_lbl), "%s", snapshot.floors[selected_floor_idx].name);
+            }
+            lv_obj_t *b_rm = button(crumbs, fl_lbl, back_to_floor_rooms_cb, nullptr, !selected_room_id[0]);
+            lv_obj_set_width(b_rm, LV_SIZE_CONTENT);
+            lv_obj_set_height(b_rm, 40);
+            lv_obj_set_style_pad_hor(b_rm, 16, 0);
+        }
+    }
+
+    // Step 3: Room Control View (exact same layout as Home!).
+    if (selected_room_id[0]) {
+        if (snapshot.room_view.loading && !in_room_detail_context()) {
+            lv_obj_t *lc = column(content, LV_PCT(100), LV_SIZE_CONTENT, 8);
+            style_card(lc);
+            text(lc, "Ruimte laden...", &ui_font_20, col_accent);
+            return;
+        }
+        if (!in_room_detail_context()) {
+            lv_obj_t *ec = column(content, LV_PCT(100), LV_SIZE_CONTENT, 8);
+            style_card(ec);
+            text(ec, "Ruimte kon niet worden geladen.", &ui_font_20, col_warn_text);
+            text(ec, "Controleer of Home Control Center in HACS op v0.2.2+ staat.", &ui_font_14, col_muted);
+            return;
+        }
+        render_room_body(content, portrait);
+        return;
+    }
+
+    // Loading / empty state for floors list.
+    if (snapshot.floors_loading && !snapshot.floors_loaded) {
+        lv_obj_t *lc = column(content, LV_PCT(100), LV_SIZE_CONTENT, 8);
+        style_card(lc);
+        text(lc, "Verdiepingen en ruimtes ophalen...", &ui_font_20, col_accent);
+        return;
+    }
+    if (snapshot.floor_count == 0) {
+        lv_obj_t *ec = column(content, LV_PCT(100), LV_SIZE_CONTENT, 8);
+        style_card(ec);
+        text(ec, "Geen verdiepingen of ruimtes gevonden", &ui_font_20, col_text);
+        text(ec, "Maak ruimtes (Areas) en verdiepingen (Floors) aan in Home Assistant of update HACS naar v0.2.2.",
+             &ui_font_14, col_muted);
+        return;
+    }
+
+    // Step 2: Room picker inside the chosen floor.
+    if (floor_valid) {
+        const PanelFloorSummary &fl = snapshot.floors[selected_floor_idx];
+        text(content, "Kies een ruimte om te bedienen", &ui_font_16, col_muted);
+
+        lv_obj_t *grid = lv_obj_create(content);
+        clear_box(grid);
+        lv_obj_set_width(grid, LV_PCT(100));
+        lv_obj_set_height(grid, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
+        lv_obj_set_style_pad_row(grid, 12, 0);
+        lv_obj_set_style_pad_column(grid, 12, 0);
+
+        const int tile_pct = portrait ? 48 : 31;
+        for (size_t r = 0; r < fl.room_count && r < 12; ++r) {
+            const PanelRoomSummary &rm = fl.rooms[r];
+            const bool any_on = rm.lights_on > 0;
+            const uintptr_t packed = (static_cast<uintptr_t>(selected_floor_idx) << 8) | r;
+
+            lv_obj_t *card = lv_button_create(grid);
+            lv_obj_set_width(card, LV_PCT(tile_pct));
+            lv_obj_set_height(card, LV_SIZE_CONTENT);
+            style_card(card, any_on);
+            lv_obj_set_style_pad_all(card, 18, 0);
+            lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+            lv_obj_set_style_pad_row(card, 8, 0);
+            lv_obj_set_style_shadow_width(card, 0, 0);
+            lv_obj_add_event_cb(card, select_room_cb, LV_EVENT_CLICKED, reinterpret_cast<void *>(packed));
+
+            lv_obj_t *top = row(card, LV_PCT(100), LV_SIZE_CONTENT, 8);
+            lv_obj_set_flex_align(top, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_set_event_bubble(top, true);
+            lv_obj_t *nm = text(top, rm.name, &ui_font_20, col_text);
+            lv_obj_set_flex_grow(nm, 1);
+            lv_label_set_long_mode(nm, LV_LABEL_LONG_DOT);
+            lv_obj_set_event_bubble(nm, true);
+            text(top, LV_SYMBOL_RIGHT, &ui_font_16, col_muted);
+
+            char meta_line[64] = "";
+            if (rm.temp[0] && rm.humidity[0]) {
+                std::snprintf(meta_line, sizeof(meta_line), "%s  ·  %s", rm.temp, rm.humidity);
+                to_dutch_decimal(meta_line);
+            } else if (rm.temp[0]) {
+                std::snprintf(meta_line, sizeof(meta_line), "%s", rm.temp);
+                to_dutch_decimal(meta_line);
+            } else if (rm.humidity[0]) {
+                std::snprintf(meta_line, sizeof(meta_line), "%s", rm.humidity);
+            }
+            if (meta_line[0]) text(card, meta_line, &ui_font_14, col_accent);
+
+            char light_line[48];
+            if (rm.lights_total == 0) {
+                std::snprintf(light_line, sizeof(light_line), "Geen lampen");
+            } else if (rm.lights_on > 0) {
+                std::snprintf(light_line, sizeof(light_line), "%u van %u lampen aan",
+                              static_cast<unsigned>(rm.lights_on), static_cast<unsigned>(rm.lights_total));
+            } else {
+                std::snprintf(light_line, sizeof(light_line), "Alles uit (%u lampen)",
+                              static_cast<unsigned>(rm.lights_total));
+            }
+            text(card, light_line, &ui_font_14, any_on ? 0xF59E0B : col_muted);
+        }
+        return;
+    }
+
+    // Step 1: Graphical Floor selector (house cross-section per floor!).
+    text(content, "Kies een verdieping", &ui_font_16, col_muted);
+
+    lv_obj_t *fgrid = lv_obj_create(content);
+    clear_box(fgrid);
+    lv_obj_set_width(fgrid, LV_PCT(100));
+    lv_obj_set_height(fgrid, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(fgrid, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_style_pad_row(fgrid, 14, 0);
+    lv_obj_set_style_pad_column(fgrid, 14, 0);
+
+    const int f_pct = portrait ? 48 : (snapshot.floor_count <= 2 ? 48 : 31);
+    for (size_t i = 0; i < snapshot.floor_count && i < 8; ++i) {
+        const PanelFloorSummary &fl = snapshot.floors[i];
+        const bool any_on = fl.lights_on > 0;
+
+        lv_obj_t *card = lv_button_create(fgrid);
+        lv_obj_set_width(card, LV_PCT(f_pct));
+        lv_obj_set_height(card, LV_SIZE_CONTENT);
+        style_card(card, any_on);
+        lv_obj_set_style_pad_all(card, 18, 0);
+        lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_row(card, 8, 0);
+        lv_obj_set_style_shadow_width(card, 0, 0);
+        lv_obj_add_event_cb(card, select_floor_cb, LV_EVENT_CLICKED,
+                            reinterpret_cast<void *>(static_cast<intptr_t>(i)));
+
+        draw_floor_house(card, fl.level, any_on);
+
+        lv_obj_t *fn = text(card, fl.name, &ui_font_20, col_text);
+        lv_obj_set_style_text_align(fn, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_event_bubble(fn, true);
+
+        char sub[64];
+        if (any_on) {
+            std::snprintf(sub, sizeof(sub), "%u %s  ·  %u lamp%s aan",
+                          static_cast<unsigned>(fl.room_count),
+                          fl.room_count == 1 ? "ruimte" : "ruimtes",
+                          static_cast<unsigned>(fl.lights_on),
+                          fl.lights_on == 1 ? "" : "en");
+        } else {
+            std::snprintf(sub, sizeof(sub), "%u %s",
+                          static_cast<unsigned>(fl.room_count),
+                          fl.room_count == 1 ? "ruimte" : "ruimtes");
+        }
+        lv_obj_t *fs = text(card, sub, &ui_font_14, any_on ? 0xF59E0B : col_muted);
+        lv_obj_set_style_text_align(fs, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_event_bubble(fs, true);
     }
 }
 
@@ -3419,6 +3822,10 @@ void render_now() {
         home(body, portrait);
         render_light_dialog();
         render_media_dialog();
+    } else if (current == Page::Rooms) {
+        rooms_page(body, portrait);
+        render_light_dialog();
+        render_media_dialog();
     } else if (current == Page::Energy) {
         energy_page(body, portrait);
     } else if (current == Page::Media) {
@@ -3449,7 +3856,7 @@ void ui_timer(lv_timer_t *) {
         (old_revision != snapshot.revision &&
          (snapshot.stage == PanelStage::ProfileSelect ||
           (snapshot.stage == PanelStage::Ready &&
-           (current == Page::Ambient || current == Page::Home ||
+           (current == Page::Ambient || current == Page::Home || current == Page::Rooms ||
             current == Page::Energy || current == Page::Media || current == Page::More))));
 
     if (needs_render) {

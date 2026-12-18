@@ -31,6 +31,10 @@ enum class CommandType : uint8_t {
     WizardBack,
     Action,
     ActionRgb,
+    RoomAction,
+    RoomActionRgb,
+    FetchRooms,
+    FetchRoomDetail,
     SetRotation,
     SetBrightness,
     SetIdleTimeout,
@@ -459,6 +463,140 @@ void url_encode_query(const char *src, char *dst, size_t cap) {
         }
     }
     dst[pos] = '\0';
+}
+
+/** Fetch all Home Assistant floors and room summaries for the Kamers page. */
+void handle_fetch_rooms() {
+    if (!active_creds.origin[0] || !active_creds.token[0]) return;
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    shared_snapshot.floors_loading = true;
+    ++shared_snapshot.revision;
+    xSemaphoreGive(state_mutex);
+
+    if (!panel_wifi_reconnect()) {
+        xSemaphoreTake(state_mutex, portMAX_DELAY);
+        shared_snapshot.floors_loading = false;
+        ++shared_snapshot.revision;
+        xSemaphoreGive(state_mutex);
+        return;
+    }
+
+    const int status = panel_http_request(active_creds.origin, "/api/home_control_center/rooms",
+                                          nullptr, active_creds.token, http_buffer, response_capacity,
+                                          active_creds.verify_tls);
+    if (status == 401) {
+        handle_revoked_token();
+        return;
+    }
+    scratch_snapshot = {};
+    const bool parsed = (status == 200) && panel_parse_floors_rooms(http_buffer, scratch_snapshot);
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    shared_snapshot.floors_loading = false;
+    if (parsed) {
+        shared_snapshot.floors_loaded = true;
+        shared_snapshot.floor_count = scratch_snapshot.floor_count;
+        for (size_t i = 0; i < scratch_snapshot.floor_count && i < 8; ++i) {
+            shared_snapshot.floors[i] = scratch_snapshot.floors[i];
+        }
+        ESP_LOGI(tag, "event=rooms_loaded floors=%zu", shared_snapshot.floor_count);
+    } else {
+        ESP_LOGW(tag, "event=rooms_fetch_failed http=%d", status);
+    }
+    ++shared_snapshot.revision;
+    xSemaphoreGive(state_mutex);
+}
+
+/** Fetch full Home-style controls for a selected Home Assistant Area on the Kamers page. */
+void handle_fetch_room_detail(const char *area_id) {
+    if (!active_creds.origin[0] || !active_creds.token[0] || !area_id || !area_id[0]) return;
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    if (std::strcmp(shared_snapshot.room_view.area_id, area_id) != 0) {
+        shared_snapshot.room_view = {};
+        copy_str(shared_snapshot.room_view.area_id, area_id);
+    }
+    shared_snapshot.room_view.loading = true;
+    ++shared_snapshot.revision;
+    xSemaphoreGive(state_mutex);
+
+    if (!panel_wifi_reconnect()) {
+        xSemaphoreTake(state_mutex, portMAX_DELAY);
+        shared_snapshot.room_view.loading = false;
+        ++shared_snapshot.revision;
+        xSemaphoreGive(state_mutex);
+        return;
+    }
+
+    char enc[128]{};
+    url_encode_query(area_id, enc, sizeof(enc));
+    char path[200];
+    std::snprintf(path, sizeof(path), "/api/home_control_center/room?area=%s", enc);
+    const int status = panel_http_request(active_creds.origin, path,
+                                          nullptr, active_creds.token, http_buffer, response_capacity,
+                                          active_creds.verify_tls);
+    if (status == 401) {
+        handle_revoked_token();
+        return;
+    }
+    scratch_snapshot.room_view = {};
+    const bool parsed = (status == 200) && panel_parse_room_detail(http_buffer, scratch_snapshot.room_view);
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    shared_snapshot.room_view.loading = false;
+    if (parsed) {
+        shared_snapshot.room_view = scratch_snapshot.room_view;
+        ESP_LOGI(tag, "event=room_loaded area=%s entities=%zu",
+                 shared_snapshot.room_view.area_id, shared_snapshot.room_view.entity_count);
+    } else {
+        ESP_LOGW(tag, "event=room_fetch_failed area=%s http=%d", area_id, status);
+    }
+    ++shared_snapshot.revision;
+    xSemaphoreGive(state_mutex);
+}
+
+/** Execute a control action scoped to a specific HA Area (from Kamers) and apply the refreshed room payload. */
+void execute_room_action(const char *area_id, const char *entity_id, const char *action,
+                         int value, const uint8_t *rgb = nullptr) {
+    if (!active_creds.origin[0] || !active_creds.token[0] || !area_id || !area_id[0]) return;
+    cJSON *body = cJSON_CreateObject();
+    if (!body) return;
+    cJSON_AddStringToObject(body, "area_id", area_id);
+    cJSON_AddStringToObject(body, "entity_id", entity_id);
+    cJSON_AddStringToObject(body, "action", action);
+    if (value >= 0) cJSON_AddNumberToObject(body, "value", value);
+    if (rgb) {
+        cJSON *arr = cJSON_CreateArray();
+        if (arr) {
+            cJSON_AddItemToArray(arr, cJSON_CreateNumber(rgb[0]));
+            cJSON_AddItemToArray(arr, cJSON_CreateNumber(rgb[1]));
+            cJSON_AddItemToArray(arr, cJSON_CreateNumber(rgb[2]));
+            cJSON_AddItemToObject(body, "rgb", arr);
+        }
+    }
+    char *json = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    if (!json) return;
+
+    const int status = panel_http_request(active_creds.origin, "/api/home_control_center/action",
+                                          json, active_creds.token, http_buffer, response_capacity,
+                                          active_creds.verify_tls);
+    cJSON_free(json);
+    if (status == 401) {
+        handle_revoked_token();
+        return;
+    }
+    if (status != 200) {
+        ESP_LOGW(tag, "event=room_action_failed area=%s entity=%s action=%s http=%d",
+                 area_id, entity_id, action, status);
+        return;
+    }
+    scratch_snapshot.room_view = {};
+    if (panel_parse_room_detail(http_buffer, scratch_snapshot.room_view)) {
+        xSemaphoreTake(state_mutex, portMAX_DELAY);
+        shared_snapshot.room_view = scratch_snapshot.room_view;
+        ++shared_snapshot.revision;
+        xSemaphoreGive(state_mutex);
+        ESP_LOGI(tag, "event=room_action_confirmed area=%s entity=%s action=%s",
+                 area_id, entity_id, action);
+    }
 }
 
 /** Fetch paginated Radio Browser (by country/query) or Spotify catalog items asynchronously. */
@@ -955,6 +1093,18 @@ void worker_task(void *) {
                 execute_action(cmd.arg1, "set_rgb", -1, cmd.rgb);
                 next_poll_us = esp_timer_get_time() + poll_interval_us;
                 break;
+            case CommandType::RoomAction:
+                execute_room_action(cmd.arg3, cmd.arg1, cmd.arg2, cmd.value);
+                break;
+            case CommandType::RoomActionRgb:
+                execute_room_action(cmd.arg3, cmd.arg1, "set_rgb", -1, cmd.rgb);
+                break;
+            case CommandType::FetchRooms:
+                handle_fetch_rooms();
+                break;
+            case CommandType::FetchRoomDetail:
+                handle_fetch_room_detail(cmd.arg1);
+                break;
             case CommandType::SetRotation:
                 sync_display_setting_to_ha("rotation", cmd.value);
                 if (panel_storage_save_rotation(cmd.value)) {
@@ -1146,6 +1296,43 @@ bool panel_choose_profile(const char *id) {
 bool panel_wizard_back() {
     Command cmd{};
     cmd.type = CommandType::WizardBack;
+    return enqueue(cmd);
+}
+
+bool panel_fetch_rooms() {
+    Command cmd{};
+    cmd.type = CommandType::FetchRooms;
+    return enqueue(cmd);
+}
+
+bool panel_fetch_room(const char *area_id) {
+    if (!area_id || !area_id[0]) return false;
+    Command cmd{};
+    cmd.type = CommandType::FetchRoomDetail;
+    copy_str(cmd.arg1, area_id);
+    return enqueue(cmd);
+}
+
+bool panel_trigger_room_action(const char *area_id, const char *entity_id, const char *action, int value) {
+    if (!area_id || !area_id[0] || !entity_id || !entity_id[0] || !action || !action[0]) return false;
+    Command cmd{};
+    cmd.type = CommandType::RoomAction;
+    copy_str(cmd.arg1, entity_id);
+    copy_str(cmd.arg2, action);
+    copy_str(cmd.arg3, area_id);
+    cmd.value = value;
+    return enqueue(cmd);
+}
+
+bool panel_trigger_room_rgb(const char *area_id, const char *entity_id, uint8_t r, uint8_t g, uint8_t b) {
+    if (!area_id || !area_id[0] || !entity_id || !entity_id[0]) return false;
+    Command cmd{};
+    cmd.type = CommandType::RoomActionRgb;
+    copy_str(cmd.arg1, entity_id);
+    copy_str(cmd.arg3, area_id);
+    cmd.rgb[0] = r;
+    cmd.rgb[1] = g;
+    cmd.rgb[2] = b;
     return enqueue(cmd);
 }
 

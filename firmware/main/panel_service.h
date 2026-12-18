@@ -139,6 +139,39 @@ struct PanelEnergy {
     PanelEnergyFlow flow;
 };
 
+/** Summary of one Home Assistant Area shown in the Kamers room list. */
+struct PanelRoomSummary {
+    char id[65];
+    char name[65];
+    uint8_t lights_on;
+    uint8_t lights_total;
+    char temp[20];
+    char humidity[16];
+};
+
+/** Summary of one Home Assistant Floor with up to 12 rooms for graphical floor selection. */
+struct PanelFloorSummary {
+    char id[65];
+    char name[65];
+    int8_t level;
+    uint8_t lights_on;
+    uint8_t room_count;
+    PanelRoomSummary rooms[12];
+};
+
+/** Loaded Home-style controls for a selected room on the Kamers page. */
+struct PanelRoomView {
+    bool loaded;
+    bool loading;
+    char area_id[65];
+    char area_name[97];
+    bool has_media_player;
+    PanelMediaPlayer media_player;
+    size_t entity_count;
+    PanelEntity entities[48];
+    PanelGroup groups[48];
+};
+
 /** OTA update directive attached by Home Assistant when a verified update is queued. */
 struct PanelOtaDirective {
     bool pending;
@@ -196,6 +229,11 @@ struct PanelSnapshot {
     PanelEntity entities[72];
     PanelGroup groups[72];
     PanelEnergy energy;
+    bool floors_loaded;
+    bool floors_loading;
+    size_t floor_count;
+    PanelFloorSummary floors[8];
+    PanelRoomView room_view;
     PanelOtaDirective ota;
     char ota_latest_version[25];
     bool ota_update_available;
@@ -219,6 +257,14 @@ bool panel_submit_login(const char *url, const char *code, bool verify_tls = fal
 bool panel_choose_profile(const char *id);
 /** Navigate back one step in the first-boot wizard. */
 bool panel_wizard_back();
+/** Fetch Home Assistant floors and room summaries for the Kamers page. */
+bool panel_fetch_rooms();
+/** Fetch full Home-style controls for a chosen Home Assistant Area on the Kamers page. */
+bool panel_fetch_room(const char *area_id);
+/** Queue a scoped control action targeting a specific Home Assistant Area (Kamers page). */
+bool panel_trigger_room_action(const char *area_id, const char *entity_id, const char *action, int value = -1);
+/** Queue an RGB color update targeting a specific Home Assistant Area (Kamers page). */
+bool panel_trigger_room_rgb(const char *area_id, const char *entity_id, uint8_t r, uint8_t g, uint8_t b);
 /** Queue a scoped room control action (toggle, set_brightness, set_kelvin, volume_set, etc.). */
 bool panel_trigger_action(const char *entity_id, const char *action, int value = -1);
 /** Queue an RGB color update for a color-capable light in the display's area. */

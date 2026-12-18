@@ -16,3 +16,7 @@ bool panel_parse_token(const char *body, char *token, size_t capacity);
 bool panel_parse_dashboard(const char *body, PanelSnapshot &out);
 /** Decode a Radio Browser or Spotify media catalog payload into a PanelSnapshot. */
 bool panel_parse_media_catalog(const char *body, PanelSnapshot &out);
+/** Decode Home Assistant floors and rooms summaries into a PanelSnapshot. */
+bool panel_parse_floors_rooms(const char *body, PanelSnapshot &out);
+/** Decode Home-style controls for a selected HA Area into a PanelRoomView. */
+bool panel_parse_room_detail(const char *body, PanelRoomView &out);

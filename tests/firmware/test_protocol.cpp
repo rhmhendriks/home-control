@@ -180,5 +180,36 @@ int main() {
     assert(snap.energy.bar_count == 1 && snap.energy.bars[0].progress == 63);
     assert(snap.ota_update_available && std::strcmp(snap.ota_latest_version, "v0.2.1") == 0);
     assert(snap.ota.pending && std::strcmp(snap.ota.version, "v0.2.1") == 0 && snap.ota.size == 2050000);
+
+    // Kamers: HA floors/rooms summary + selected room Home-style detail parsing.
+    const char *floors_json = R"JSON({
+        "floors": [
+            {
+                "id": "begane_grond", "name": "Begane grond", "level": 0, "lights_on": 2,
+                "rooms": [
+                    {"id": "living", "name": "Woonkamer", "lights_on": 2, "lights_total": 4, "temp": "21.5 °C", "humidity": "48 %"},
+                    {"id": "kitchen", "name": "Keuken", "lights_on": 0, "lights_total": 2}
+                ]
+            }
+        ]
+    })JSON";
+    assert(panel_parse_floors_rooms(floors_json, snap));
+    assert(snap.floor_count == 1 && snap.floors[0].level == 0 && snap.floors[0].lights_on == 2);
+    assert(snap.floors[0].room_count == 2 && std::strcmp(snap.floors[0].rooms[0].temp, "21.5 °C") == 0);
+
+    const char *room_json = R"JSON({
+        "area_id": "kitchen",
+        "area": "Keuken",
+        "media_player": {"id":"media_player.kitchen","name":"Keukenspeaker","state":"idle","volume":35},
+        "widgets": [{"id":"sensor.k_temp","name":"Temperatuur","state":"19.8","unit":"°C"}],
+        "scenes": [{"id":"scene.koken","name":"Koken","state":"ready"}],
+        "lights": [{"id":"light.keuken","name":"Keukenlamp","state":"on","can_dim":true,"brightness":80}],
+        "switches": [{"id":"switch.koffie","name":"Koffie","state":"off"}],
+        "devices": []
+    })JSON";
+    PanelRoomView rv{};
+    assert(panel_parse_room_detail(room_json, rv));
+    assert(rv.loaded && std::strcmp(rv.area_id, "kitchen") == 0 && rv.has_media_player);
+    assert(rv.entity_count == 4 && rv.groups[2] == PanelGroup::Light && rv.entities[2].brightness == 80);
     return 0;
 }

@@ -562,3 +562,107 @@ bool panel_parse_media_catalog(const char *body, PanelSnapshot &out) {
     }
     return true;
 }
+
+bool panel_parse_floors_rooms(const char *body, PanelSnapshot &out) {
+    const Json root = parse(body);
+    if (!root) return false;
+    const cJSON *floors = cJSON_GetObjectItemCaseSensitive(root.get(), "floors");
+    if (!cJSON_IsArray(floors)) return false;
+
+    out.floor_count = 0;
+    const cJSON *fnode = nullptr;
+    cJSON_ArrayForEach(fnode, floors) {
+        if (out.floor_count == 8) break;
+        if (!cJSON_IsObject(fnode)) continue;
+        const char *fid = value(fnode, "id");
+        const char *fname = value(fnode, "name");
+        if (!fid || !*fid) continue;
+        PanelFloorSummary &fl = out.floors[out.floor_count++];
+        fl = {};
+        text(fl.id, fid);
+        text(fl.name, fname && *fname ? fname : fid);
+        const cJSON *lvl = cJSON_GetObjectItemCaseSensitive(fnode, "level");
+        fl.level = cJSON_IsNumber(lvl) ? static_cast<int8_t>(lvl->valueint) : 0;
+        const cJSON *lon = cJSON_GetObjectItemCaseSensitive(fnode, "lights_on");
+        fl.lights_on = (cJSON_IsNumber(lon) && lon->valueint > 0) ? static_cast<uint8_t>(lon->valueint) : 0;
+        const cJSON *rooms = cJSON_GetObjectItemCaseSensitive(fnode, "rooms");
+        if (cJSON_IsArray(rooms)) {
+            const cJSON *rnode = nullptr;
+            cJSON_ArrayForEach(rnode, rooms) {
+                if (fl.room_count == 12) break;
+                if (!cJSON_IsObject(rnode)) continue;
+                const char *rid = value(rnode, "id");
+                const char *rname = value(rnode, "name");
+                if (!rid || !*rid) continue;
+                PanelRoomSummary &rm = fl.rooms[fl.room_count++];
+                rm = {};
+                text(rm.id, rid);
+                text(rm.name, rname && *rname ? rname : rid);
+                const cJSON *rlon = cJSON_GetObjectItemCaseSensitive(rnode, "lights_on");
+                const cJSON *rltot = cJSON_GetObjectItemCaseSensitive(rnode, "lights_total");
+                rm.lights_on = (cJSON_IsNumber(rlon) && rlon->valueint > 0) ? static_cast<uint8_t>(rlon->valueint) : 0;
+                rm.lights_total = (cJSON_IsNumber(rltot) && rltot->valueint > 0) ? static_cast<uint8_t>(rltot->valueint) : 0;
+                text(rm.temp, value(rnode, "temp"));
+                text(rm.humidity, value(rnode, "humidity"));
+            }
+        }
+    }
+    return true;
+}
+
+bool panel_parse_room_detail(const char *body, PanelRoomView &out) {
+    const Json root = parse(body);
+    if (!root) return false;
+    const char *aid = value(root.get(), "area_id");
+    const char *aname = value(root.get(), "area");
+    if (!aid || !*aid || !aname) return false;
+
+    out = {};
+    out.loaded = true;
+    out.loading = false;
+    text(out.area_id, aid);
+    text(out.area_name, aname);
+
+    const cJSON *media = cJSON_GetObjectItemCaseSensitive(root.get(), "media_player");
+    if (cJSON_IsObject(media)) {
+        PanelMediaPlayer &mp = out.media_player;
+        mp = {};
+        mp.volume = -1;
+        if (entity(media, mp.base)) {
+            text(mp.title, value(media, "title"));
+            text(mp.artist, value(media, "artist"));
+            text(mp.art, value(media, "art"));
+            const cJSON *vol = cJSON_GetObjectItemCaseSensitive(media, "volume");
+            if (cJSON_IsNumber(vol) && vol->valueint >= 0 && vol->valueint <= 100) {
+                mp.volume = static_cast<int8_t>(vol->valueint);
+            }
+            mp.muted = flag(media, "muted");
+            mp.is_default = flag(media, "is_default");
+            mp.spotify_capable = flag(media, "spotify_capable");
+            out.has_media_player = true;
+        }
+    }
+
+    constexpr struct {
+        const char *key;
+        PanelGroup group;
+    } groups[] = {
+        {"widgets", PanelGroup::Widget},
+        {"scenes", PanelGroup::Scene},
+        {"lights", PanelGroup::Light},
+        {"switches", PanelGroup::Switch},
+        {"devices", PanelGroup::Device},
+    };
+    for (const auto &g : groups) {
+        const cJSON *list = cJSON_GetObjectItemCaseSensitive(root.get(), g.key);
+        if (!cJSON_IsArray(list)) continue;
+        const cJSON *node = nullptr;
+        cJSON_ArrayForEach(node, list) {
+            if (out.entity_count == 48) break;
+            if (entity(node, out.entities[out.entity_count])) {
+                out.groups[out.entity_count++] = g.group;
+            }
+        }
+    }
+    return true;
+}
