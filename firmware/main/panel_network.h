@@ -24,3 +24,7 @@ int panel_http_request(const char *origin, const char *route, const char *payloa
 int panel_http_get_binary(const char *origin, const char *route, const char *token,
                           uint8_t *out, size_t capacity, size_t &out_len,
                           bool verify_tls = false);
+/** Upload a raw binary payload (e.g. JPEG screenshot) via HTTP/HTTPS POST. */
+int panel_http_post_binary(const char *origin, const char *route, const char *token,
+                           const char *content_type, const uint8_t *data, size_t len,
+                           bool verify_tls = false);

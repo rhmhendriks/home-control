@@ -1,5 +1,7 @@
 #include "ui.h"
+#include "display.h"
 #include "esp_heap_caps.h"
+#include "esp_jpeg_enc.h"
 #include "esp_log.h"
 #include "lvgl.h"
 #include "navigation.h"
@@ -4413,4 +4415,78 @@ void ui_init() {
     render_now();
     lv_timer_create(ui_timer, 300, nullptr);
     lv_timer_create(flow_anim_timer, 45, nullptr);
+}
+
+bool ui_capture_screenshot_jpeg(uint8_t **out_buf, size_t *out_len, int *out_w, int *out_h,
+                                char *out_page, size_t page_cap) {
+    if (!out_buf || !out_len) return false;
+    *out_buf = nullptr;
+    *out_len = 0;
+
+    if (!lvgl_display_lock(1000)) return false;
+    lv_obj_t *scr = lv_screen_active();
+    if (!scr) {
+        lvgl_display_unlock();
+        return false;
+    }
+    lv_obj_update_layout(scr);
+    const int w = static_cast<int>(lv_obj_get_width(scr));
+    const int h = static_cast<int>(lv_obj_get_height(scr));
+    if (w <= 0 || h <= 0) {
+        lvgl_display_unlock();
+        return false;
+    }
+    if (out_page && page_cap > 0) {
+        std::snprintf(out_page, page_cap, "%s", page_title(current));
+    }
+    const size_t raw_size = static_cast<size_t>(w) * static_cast<size_t>(h) * 2U;
+    uint8_t *raw_buf = static_cast<uint8_t *>(heap_caps_malloc(raw_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!raw_buf) {
+        lvgl_display_unlock();
+        return false;
+    }
+    lv_draw_buf_t dbuf{};
+    lv_draw_buf_init(&dbuf, w, h, LV_COLOR_FORMAT_RGB565, static_cast<uint32_t>(w) * 2U, raw_buf, static_cast<uint32_t>(raw_size));
+    const lv_result_t snap_res = lv_snapshot_take_to_draw_buf(scr, LV_COLOR_FORMAT_RGB565, &dbuf);
+    lvgl_display_unlock();
+
+    if (snap_res != LV_RESULT_OK) {
+        heap_caps_free(raw_buf);
+        return false;
+    }
+
+    constexpr size_t jpeg_cap = 512U * 1024U;
+    uint8_t *jpeg_buf = static_cast<uint8_t *>(heap_caps_malloc(jpeg_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!jpeg_buf) {
+        heap_caps_free(raw_buf);
+        return false;
+    }
+
+    jpeg_enc_config_t cfg = DEFAULT_JPEG_ENC_CONFIG();
+    cfg.width = w;
+    cfg.height = h;
+    cfg.src_type = JPEG_PIXEL_FORMAT_RGB565_LE;
+    cfg.subsampling = JPEG_SUBSAMPLE_420;
+    cfg.quality = 75;
+    cfg.rotate = JPEG_ROTATE_0D;
+    cfg.task_enable = false;
+
+    jpeg_enc_handle_t enc = nullptr;
+    jpeg_error_t jerr = jpeg_enc_open(&cfg, &enc);
+    int jpeg_size = 0;
+    if (jerr == JPEG_ERR_OK && enc) {
+        jerr = jpeg_enc_process(enc, raw_buf, static_cast<int>(raw_size), jpeg_buf, static_cast<int>(jpeg_cap), &jpeg_size);
+        jpeg_enc_close(enc);
+    }
+    heap_caps_free(raw_buf);
+
+    if (jerr != JPEG_ERR_OK || jpeg_size <= 0) {
+        heap_caps_free(jpeg_buf);
+        return false;
+    }
+    *out_buf = jpeg_buf;
+    *out_len = static_cast<size_t>(jpeg_size);
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    return true;
 }

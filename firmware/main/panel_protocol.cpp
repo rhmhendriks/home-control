@@ -571,6 +571,7 @@ bool panel_parse_dashboard(const char *body, PanelSnapshot &out) {
             out.ota.size = (cJSON_IsNumber(sz) && sz->valuedouble > 0) ? static_cast<size_t>(sz->valuedouble) : 0;
         }
     }
+    out.capture_screenshot = flag(root.get(), "capture_screenshot");
     return true;
 }
 

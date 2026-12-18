@@ -487,3 +487,54 @@ int panel_http_get_binary(const char *origin, const char *route, const char *tok
     esp_http_client_cleanup(client);
     return status;
 }
+
+int panel_http_post_binary(const char *origin, const char *route, const char *token,
+                           const char *content_type, const uint8_t *data, size_t len,
+                           bool verify_tls) {
+    if (!origin || !route || !data || len == 0) return 0;
+
+    const bool is_https = (std::strncmp(origin, "https://", 8) == 0);
+    if (is_https && verify_tls && !network_time()) return 0;
+
+    char url[256];
+    if (std::snprintf(url, sizeof(url), "%s%s", origin, route) >= static_cast<int>(sizeof(url))) return 0;
+
+    esp_http_client_config_t config{};
+    config.url = url;
+    config.method = HTTP_METHOD_POST;
+    if (is_https && verify_tls) {
+        config.crt_bundle_attach = esp_crt_bundle_attach;
+        config.skip_cert_common_name_check = false;
+    } else {
+        config.skip_cert_common_name_check = true;
+    }
+    config.buffer_size = 1024;
+    config.buffer_size_tx = 4096;
+    config.disable_auto_redirect = true;
+    config.timeout_ms = 12000;
+
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (!client) return 0;
+
+    int status = 0;
+    do {
+        if (content_type && esp_http_client_set_header(client, "Content-Type", content_type) != ESP_OK) break;
+        if (token && esp_http_client_set_header(client, "X-Home-Control-Token", token) != ESP_OK) break;
+        esp_http_client_set_header(client, "X-HCC-Firmware", PANEL_FW_VERSION);
+        if (esp_http_client_open(client, static_cast<int>(len)) != ESP_OK) break;
+        size_t sent = 0;
+        while (sent < len) {
+            const size_t chunk = (len - sent > 4096) ? 4096 : (len - sent);
+            const int n = esp_http_client_write(client, reinterpret_cast<const char *>(data + sent), static_cast<int>(chunk));
+            if (n <= 0) break;
+            sent += static_cast<size_t>(n);
+        }
+        if (sent != len) break;
+        const int64_t declared = esp_http_client_fetch_headers(client);
+        if (declared < 0 && !esp_http_client_is_chunked_response(client)) break;
+        status = esp_http_client_get_status_code(client);
+    } while (false);
+
+    esp_http_client_cleanup(client);
+    return status;
+}

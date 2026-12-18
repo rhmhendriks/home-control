@@ -4,6 +4,7 @@
 #include "panel_ota.h"
 #include "panel_protocol.h"
 #include "panel_storage.h"
+#include "ui.h"
 
 #include "cJSON.h"
 #include "esp_heap_caps.h"
@@ -398,6 +399,25 @@ bool fetch_dashboard(bool force_ready) {
     if (scratch_snapshot.ota.pending) {
         const PanelOtaDirective pending_copy = scratch_snapshot.ota;
         run_ota_directive(pending_copy);
+    }
+    if (scratch_snapshot.capture_screenshot) {
+        uint8_t *jpeg_buf = nullptr;
+        size_t jpeg_len = 0;
+        int w = 0, h = 0;
+        char page_name[32]{};
+        if (ui_capture_screenshot_jpeg(&jpeg_buf, &jpeg_len, &w, &h, page_name, sizeof(page_name)) && jpeg_buf && jpeg_len > 0) {
+            char shot_route[160];
+            std::snprintf(shot_route, sizeof(shot_route),
+                          "/api/home_control_center/screenshot?w=%d&h=%d&page=%s",
+                          w, h, page_name[0] ? page_name : "unknown");
+            const int shot_status = panel_http_post_binary(
+                active_creds.origin, shot_route, active_creds.token,
+                "image/jpeg", jpeg_buf, jpeg_len, active_creds.verify_tls);
+            ESP_LOGI(tag, "event=screenshot_upload status=%d bytes=%zu page=%s", shot_status, jpeg_len, page_name);
+            heap_caps_free(jpeg_buf);
+        } else {
+            ESP_LOGW(tag, "event=screenshot_capture_failed");
+        }
     }
     return true;
 }

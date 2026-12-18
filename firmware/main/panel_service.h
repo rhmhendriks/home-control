@@ -309,6 +309,7 @@ struct PanelSnapshot {
     uint8_t ota_progress;
     char ota_version[25];
     char ota_message[129];
+    bool capture_screenshot;
 };
 
 /** Start the asynchronous panel worker task before constructing the UI. */
