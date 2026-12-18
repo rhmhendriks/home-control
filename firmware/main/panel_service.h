@@ -139,6 +139,15 @@ struct PanelEnergy {
     PanelEnergyFlow flow;
 };
 
+/** OTA update directive attached by Home Assistant when a verified update is queued. */
+struct PanelOtaDirective {
+    bool pending;
+    char version[25];
+    char sha256[65];
+    char url[193];
+    size_t size;
+};
+
 /** A consistent copy of the current non-secret dashboard and wizard state. */
 struct PanelSnapshot {
     uint32_t revision;
@@ -187,6 +196,11 @@ struct PanelSnapshot {
     PanelEntity entities[72];
     PanelGroup groups[72];
     PanelEnergy energy;
+    PanelOtaDirective ota;
+    bool ota_active;
+    uint8_t ota_progress;
+    char ota_version[25];
+    char ota_message[129];
 };
 
 /** Start the asynchronous panel worker task before constructing the UI. */

@@ -497,6 +497,23 @@ bool panel_parse_dashboard(const char *body, PanelSnapshot &out) {
             read_num("water_m3", out.energy.flow.has_water_m3, out.energy.flow.water_m3);
         }
     }
+
+    // Optional OTA update directive from Home Assistant.
+    out.ota = {};
+    const cJSON *ota = cJSON_GetObjectItemCaseSensitive(root.get(), "ota");
+    if (cJSON_IsObject(ota)) {
+        const char *ver = value(ota, "version");
+        const char *sha = value(ota, "sha256");
+        const char *url = value(ota, "url");
+        const cJSON *sz = cJSON_GetObjectItemCaseSensitive(ota, "size");
+        if (ver && ver[0] && sha && std::strlen(sha) == 64 && url && url[0] == '/') {
+            out.ota.pending = true;
+            text(out.ota.version, ver);
+            text(out.ota.sha256, sha);
+            text(out.ota.url, url);
+            out.ota.size = (cJSON_IsNumber(sz) && sz->valuedouble > 0) ? static_cast<size_t>(sz->valuedouble) : 0;
+        }
+    }
     return true;
 }
 

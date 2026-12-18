@@ -1,6 +1,7 @@
 #include "panel_service.h"
 #include "display.h"
 #include "panel_network.h"
+#include "panel_ota.h"
 #include "panel_protocol.h"
 #include "panel_storage.h"
 
@@ -76,6 +77,9 @@ char *http_buffer;
 uint8_t applied_brightness = 100;
 bool remote_rot_initialized = false;
 int last_remote_rotation = 0;
+bool ota_boot_confirmed = false;
+char last_failed_ota_sha[65]{};
+uint8_t last_reported_ota_pct = 0;
 
 #define shared_snapshot (*shared_snapshot_ptr)
 #define scratch_snapshot (*scratch_snapshot_ptr)
@@ -90,6 +94,82 @@ void copy_str(char (&dst)[Size], const char *src) {
     const size_t len = strnlen(src, Size - 1);
     std::memcpy(dst, src, len);
     dst[len] = '\0';
+}
+
+/** Send live OTA status/progress back to Home Assistant so the HA Sidebar shows progress. */
+void report_ota_status_to_ha(const char *status, uint8_t progress, const char *message) {
+    if (!active_creds.origin[0] || !active_creds.token[0] || !panel_wifi_is_connected()) return;
+    cJSON *body = cJSON_CreateObject();
+    if (!body) return;
+    cJSON_AddStringToObject(body, "entity_id", "ota");
+    cJSON_AddStringToObject(body, "action", "ota_status");
+    cJSON_AddStringToObject(body, "status", status ? status : "downloading");
+    cJSON_AddNumberToObject(body, "progress", progress);
+    if (message && message[0]) cJSON_AddStringToObject(body, "message", message);
+    char *json = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    if (!json) return;
+    panel_http_request(active_creds.origin, "/api/home_control_center/action",
+                       json, active_creds.token, http_buffer, response_capacity,
+                       active_creds.verify_tls);
+    cJSON_free(json);
+}
+
+/** Progress callback invoked by panel_ota_perform() during streaming download. */
+void on_ota_progress(const char *status, uint8_t progress_pct, const char *message) {
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    shared_snapshot.ota_active = true;
+    shared_snapshot.ota_progress = progress_pct;
+    if (message && message[0]) copy_str(shared_snapshot.ota_message, message);
+    ++shared_snapshot.revision;
+    xSemaphoreGive(state_mutex);
+
+    const bool milestone =
+        std::strcmp(status, "verifying") == 0 ||
+        std::strcmp(status, "rebooting") == 0 ||
+        progress_pct == 1 ||
+        progress_pct >= last_reported_ota_pct + 20;
+    if (milestone) {
+        last_reported_ota_pct = progress_pct;
+        report_ota_status_to_ha(status, progress_pct, message);
+    }
+}
+
+/** Execute a queued OTA update directive safely with SHA-256 verification and automatic rollback on bad boot. */
+void run_ota_directive(const PanelOtaDirective &ota) {
+    if (!ota.pending || !ota.sha256[0] || !ota.url[0]) return;
+    if (std::strcmp(ota.sha256, last_failed_ota_sha) == 0) return;
+
+    ESP_LOGI(tag, "event=ota_start version=%s size=%zu sha256=%.12s",
+             ota.version, ota.size, ota.sha256);
+    last_reported_ota_pct = 0;
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    shared_snapshot.ota_active = true;
+    shared_snapshot.ota_progress = 0;
+    copy_str(shared_snapshot.ota_version, ota.version);
+    copy_str(shared_snapshot.ota_message, "Firmware-update voorbereiden...");
+    ++shared_snapshot.revision;
+    xSemaphoreGive(state_mutex);
+
+    char err_msg[129]{};
+    const bool ok = panel_ota_perform(active_creds.origin, ota.url, active_creds.token,
+                                      active_creds.verify_tls, ota.sha256, ota.size,
+                                      on_ota_progress, err_msg, sizeof(err_msg));
+    if (ok) {
+        vTaskDelay(pdMS_TO_TICKS(600));
+        esp_restart();
+        return;
+    }
+
+    ESP_LOGE(tag, "event=ota_failed version=%s err=%s", ota.version, err_msg);
+    copy_str(last_failed_ota_sha, ota.sha256);
+    report_ota_status_to_ha("failed", 0, err_msg[0] ? err_msg : "OTA-update mislukt.");
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    shared_snapshot.ota_active = false;
+    shared_snapshot.ota_progress = 0;
+    copy_str(shared_snapshot.ota_message, err_msg);
+    ++shared_snapshot.revision;
+    xSemaphoreGive(state_mutex);
 }
 
 /** Check whether a parsed dashboard matches the currently published snapshot. */
@@ -277,6 +357,14 @@ bool fetch_dashboard(bool force_ready) {
         return false;
     }
     apply_dashboard(scratch_snapshot, force_ready);
+    if (!ota_boot_confirmed) {
+        ota_boot_confirmed = true;
+        panel_ota_confirm_valid_boot();
+    }
+    if (scratch_snapshot.ota.pending) {
+        const PanelOtaDirective pending_copy = scratch_snapshot.ota;
+        run_ota_directive(pending_copy);
+    }
     return true;
 }
 
@@ -798,7 +886,8 @@ void worker_task(void *) {
     int64_t next_poll_us = 0;
 
     if (active_creds.ssid[0] && active_creds.origin[0] && active_creds.token[0]) {
-        ESP_LOGI(tag, "event=saved_credentials_connecting origin=%s", active_creds.origin);
+        ESP_LOGI(tag, "event=saved_credentials_connecting origin=%s fw=%s pending_verify=%d",
+                 active_creds.origin, PANEL_FW_VERSION, panel_ota_is_pending_verify() ? 1 : 0);
         if (panel_wifi_connect(active_creds.ssid, active_creds.password) == ESP_OK) {
             fetch_dashboard(true);
         } else {
@@ -807,9 +896,15 @@ void worker_task(void *) {
         }
         next_poll_us = esp_timer_get_time() + poll_interval_us;
     } else {
-        ESP_LOGI(tag, "event=first_boot_wizard");
+        // Fresh device with no saved credentials: confirm valid boot once display/wizard is live.
+        panel_ota_confirm_valid_boot();
+        ota_boot_confirmed = true;
+        ESP_LOGI(tag, "event=first_boot_wizard fw=%s", PANEL_FW_VERSION);
         handle_scan_wifi();
     }
+
+    const int64_t boot_us = esp_timer_get_time();
+    constexpr int64_t ota_health_timeout_us = 90LL * 1000000LL;
 
     Command cmd{};
     for (;;) {
@@ -920,6 +1015,12 @@ void worker_task(void *) {
             next_poll_us = esp_timer_get_time() + poll_interval_us;
         } else if (is_ready && !received) {
             fetch_one_pending_art();
+        }
+
+        // Brick-proof OTA watchdog: if newly booted OTA firmware fails to reach HA within 90s, roll back.
+        if (!ota_boot_confirmed && panel_ota_is_pending_verify() &&
+            active_creds.token[0] && (esp_timer_get_time() - boot_us) > ota_health_timeout_us) {
+            panel_ota_rollback_now();
         }
     }
 }

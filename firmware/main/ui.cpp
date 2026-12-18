@@ -3,6 +3,7 @@
 #include "esp_log.h"
 #include "lvgl.h"
 #include "navigation.h"
+#include "panel_ota.h"
 #include "panel_service.h"
 #include "ui_fonts.h"
 #include <cmath>
@@ -3256,6 +3257,8 @@ void placeholder(lv_obj_t *body) {
     std::snprintf(line, sizeof(line), "Opslag: %s",
                   snapshot.storage_encrypted ? "Versleutelde NVS" : "Standaard NVS (ontwikkelbord)");
     text(info, line);
+    std::snprintf(line, sizeof(line), "Firmware: %s (Dual-OTA + auto-rollback)", PANEL_FW_VERSION);
+    text(info, line, &ui_font_14, col_accent);
 
     status_label = text(content, "", &ui_font_14, col_warn_text);
     lv_obj_t *reset_btn = button(
@@ -3279,6 +3282,46 @@ void render_now() {
     wifi_list = nullptr;
     keyboard = nullptr;
     media_search_field = nullptr;
+
+    if (snapshot_valid && snapshot.ota_active) {
+        lv_obj_t *ov = lv_obj_create(root);
+        clear_box(ov);
+        lv_obj_set_size(ov, LV_PCT(100), LV_PCT(100));
+        lv_obj_set_style_bg_color(ov, lv_color_hex(0x0B0D11), 0);
+        lv_obj_set_style_bg_opa(ov, LV_OPA_COVER, 0);
+        lv_obj_set_flex_flow(ov, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(ov, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_row(ov, 18, 0);
+
+        lv_obj_t *card = column(ov, 540, LV_SIZE_CONTENT, 16);
+        style_card(card, true);
+        lv_obj_set_style_pad_all(card, 28, 0);
+        lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+        char ota_title[64];
+        std::snprintf(ota_title, sizeof(ota_title), "Firmware bijwerken (%s)",
+                      snapshot.ota_version[0] ? snapshot.ota_version : "OTA");
+        text(card, ota_title, &ui_font_24, col_text);
+        text(card, snapshot.ota_message[0] ? snapshot.ota_message : "Bezig met downloaden...",
+             &ui_font_16, col_accent);
+
+        lv_obj_t *bar = lv_bar_create(card);
+        lv_obj_set_size(bar, 460, 14);
+        lv_bar_set_range(bar, 0, 100);
+        lv_bar_set_value(bar, snapshot.ota_progress > 100 ? 100 : snapshot.ota_progress, LV_ANIM_OFF);
+        lv_obj_set_style_radius(bar, 7, LV_PART_MAIN);
+        lv_obj_set_style_radius(bar, 7, LV_PART_INDICATOR);
+        lv_obj_set_style_bg_color(bar, lv_color_hex(0x202630), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(bar, lv_color_hex(0x38BDF8), LV_PART_INDICATOR);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_INDICATOR);
+
+        char pct_txt[24];
+        std::snprintf(pct_txt, sizeof(pct_txt), "%u%%", static_cast<unsigned>(snapshot.ota_progress));
+        text(card, pct_txt, &ui_font_28, col_text);
+        text(card, "Schakel de stroom niet uit — scherm herstart automatisch.", &ui_font_14, col_muted);
+        return;
+    }
 
     if (snapshot_valid && snapshot.stage != PanelStage::Ready) {
         wizard();
