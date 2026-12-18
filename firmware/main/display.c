@@ -1,11 +1,15 @@
 #include <string.h>
 #include "sdkconfig.h"
 #include "driver/gpio.h"
+#include "driver/ledc.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_board_device.h"
 #include "esp_board_manager.h"
 #include "esp_board_manager_includes.h"
+#include "esp_board_periph.h"
+#include "dev_ledc_ctrl.h"
+#include "periph_ledc.h"
 #include "esp_lv_adapter.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -250,6 +254,34 @@ fail:
                 ESP_LOGE(TAG, "Cleanup of %s failed: %s", names[i], esp_err_to_name(cleanup));
             }
         }
+    }
+    return ret;
+}
+
+esp_err_t display_set_brightness(int percent)
+{
+    if (percent < 5) percent = 5;
+    if (percent > 100) percent = 100;
+    if (!esp_board_manager_check_name("lcd_brightness")) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    periph_ledc_handle_t *ledc_handle = NULL;
+    dev_ledc_ctrl_config_t *ctrl_cfg = NULL;
+    periph_ledc_config_t *ledc_cfg = NULL;
+    esp_err_t ret = esp_board_manager_get_device_handle("lcd_brightness", (void **)&ledc_handle);
+    if (ret != ESP_OK || !ledc_handle) return ret != ESP_OK ? ret : ESP_ERR_INVALID_STATE;
+    ret = esp_board_manager_get_device_config("lcd_brightness", (void **)&ctrl_cfg);
+    if (ret != ESP_OK || !ctrl_cfg || !ctrl_cfg->ledc_name) return ret != ESP_OK ? ret : ESP_ERR_INVALID_STATE;
+    ret = esp_board_periph_get_config(ctrl_cfg->ledc_name, (void **)&ledc_cfg);
+    if (ret != ESP_OK || !ledc_cfg) return ret != ESP_OK ? ret : ESP_ERR_INVALID_STATE;
+
+    const uint32_t max_duty = (1U << (uint32_t)ledc_cfg->duty_resolution) - 1U;
+    const uint32_t duty = ((uint32_t)percent * max_duty) / 100U;
+    ret = ledc_set_duty(ledc_handle->speed_mode, ledc_handle->channel, duty);
+    if (ret != ESP_OK) return ret;
+    ret = ledc_update_duty(ledc_handle->speed_mode, ledc_handle->channel);
+    if (ret == ESP_OK) {
+        ESP_LOGI(TAG, "event=brightness_set percent=%d duty=%" PRIu32, percent, duty);
     }
     return ret;
 }

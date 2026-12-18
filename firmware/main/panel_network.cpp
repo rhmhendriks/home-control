@@ -336,6 +336,7 @@ int panel_http_request(const char *origin, const char *route, const char *payloa
             set_err("header-fout");
             break;
         }
+        esp_http_client_set_header(client, "X-HCC-Firmware", "v0.1.0");
 
         const int length = payload ? static_cast<int>(std::strlen(payload)) : 0;
         const esp_err_t open_err = esp_http_client_open(client, length);

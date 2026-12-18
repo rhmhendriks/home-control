@@ -1,4 +1,5 @@
 #include "panel_service.h"
+#include "display.h"
 #include "panel_network.h"
 #include "panel_protocol.h"
 #include "panel_storage.h"
@@ -30,6 +31,8 @@ enum class CommandType : uint8_t {
     Action,
     ActionRgb,
     SetRotation,
+    SetBrightness,
+    SetIdleTimeout,
     SetEnergyPeriod,
     FetchMediaCatalog,
     PlayMedia,
@@ -70,6 +73,9 @@ PanelCredentials active_creds{};
 char pending_session[97]{};
 char active_energy_period[10] = "day";
 char *http_buffer;
+uint8_t applied_brightness = 100;
+bool remote_rot_initialized = false;
+int last_remote_rotation = 0;
 
 #define shared_snapshot (*shared_snapshot_ptr)
 #define scratch_snapshot (*scratch_snapshot_ptr)
@@ -90,7 +96,9 @@ void copy_str(char (&dst)[Size], const char *src) {
 bool dashboard_matches(const PanelSnapshot &current, const PanelSnapshot &parsed, bool wifi_up) {
     if (current.stale || current.wifi_connected != wifi_up ||
         current.has_media_player != parsed.has_media_player ||
-        current.entity_count != parsed.entity_count) {
+        current.entity_count != parsed.entity_count ||
+        current.brightness_pct != parsed.brightness_pct ||
+        current.idle_timeout_s != parsed.idle_timeout_s) {
         return false;
     }
     if (std::strcmp(current.display_name, parsed.display_name) != 0 ||
@@ -170,13 +178,51 @@ void apply_dashboard(const PanelSnapshot &parsed, bool force_ready) {
         shared_snapshot.groups[i] = parsed.groups[i];
     }
     shared_snapshot.energy = parsed.energy;
+    bool need_rotation_reboot = false;
+    int next_rotation = shared_snapshot.rotation_degrees;
+    uint8_t next_brightness = shared_snapshot.brightness_pct;
+    if (parsed.has_remote_display) {
+        shared_snapshot.has_remote_display = true;
+        shared_snapshot.remote_rotation_degrees = parsed.remote_rotation_degrees;
+        shared_snapshot.brightness_pct = parsed.brightness_pct;
+        shared_snapshot.idle_timeout_s = parsed.idle_timeout_s;
+        next_brightness = parsed.brightness_pct;
+        // Apply rotation synced from HA Sidebar: reboot when HA explicitly changed rotation
+        // OR when HA already differs from local after initial sync.
+        if (!remote_rot_initialized) {
+            remote_rot_initialized = true;
+            last_remote_rotation = parsed.remote_rotation_degrees;
+            if (parsed.remote_rotation_degrees != shared_snapshot.rotation_degrees) {
+                need_rotation_reboot = true;
+                next_rotation = parsed.remote_rotation_degrees;
+            }
+        } else if (parsed.remote_rotation_degrees != last_remote_rotation) {
+            last_remote_rotation = parsed.remote_rotation_degrees;
+            if (parsed.remote_rotation_degrees != shared_snapshot.rotation_degrees) {
+                need_rotation_reboot = true;
+                next_rotation = parsed.remote_rotation_degrees;
+            }
+        }
+    }
     if (changed) {
         ++shared_snapshot.revision;
-        ESP_LOGI(tag, "event=dashboard_updated display=%s area=%s entities=%zu media=%d",
+        ESP_LOGI(tag, "event=dashboard_updated display=%s area=%s entities=%zu media=%d bri=%u idle=%us",
                  shared_snapshot.display_name, shared_snapshot.area,
-                 shared_snapshot.entity_count, shared_snapshot.has_media_player ? 1 : 0);
+                 shared_snapshot.entity_count, shared_snapshot.has_media_player ? 1 : 0,
+                 static_cast<unsigned>(shared_snapshot.brightness_pct),
+                 static_cast<unsigned>(shared_snapshot.idle_timeout_s));
     }
     xSemaphoreGive(state_mutex);
+
+    if (next_brightness >= 10 && next_brightness <= 100 && next_brightness != applied_brightness) {
+        applied_brightness = next_brightness;
+        display_set_brightness(next_brightness);
+    }
+    if (need_rotation_reboot && panel_storage_save_rotation(next_rotation)) {
+        ESP_LOGI(tag, "event=remote_rotation_applied degrees=%d rebooting=1", next_rotation);
+        vTaskDelay(pdMS_TO_TICKS(150));
+        esp_restart();
+    }
 }
 
 /** Mark the active dashboard stale when Home Assistant or Wi-Fi is temporarily unreachable. */
@@ -232,6 +278,30 @@ bool fetch_dashboard(bool force_ready) {
     }
     apply_dashboard(scratch_snapshot, force_ready);
     return true;
+}
+
+/** Sync display hardware settings (rotation, brightness, idle_timeout_s) back to Home Assistant. */
+void sync_display_setting_to_ha(const char *field, int val) {
+    if (!active_creds.origin[0] || !active_creds.token[0] || !panel_wifi_is_connected()) return;
+    cJSON *body = cJSON_CreateObject();
+    if (!body) return;
+    cJSON_AddStringToObject(body, "entity_id", "display");
+    cJSON_AddStringToObject(body, "action", "update_display_settings");
+    cJSON_AddNumberToObject(body, field, val);
+    cJSON_AddStringToObject(body, "period", active_energy_period[0] ? active_energy_period : "day");
+    char *json = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    if (!json) return;
+    const int status = panel_http_request(active_creds.origin, "/api/home_control_center/action",
+                                          json, active_creds.token, http_buffer, response_capacity,
+                                          active_creds.verify_tls);
+    cJSON_free(json);
+    if (status == 200) {
+        scratch_snapshot = {};
+        if (panel_parse_dashboard(http_buffer, scratch_snapshot)) {
+            apply_dashboard(scratch_snapshot, false);
+        }
+    }
 }
 
 /** Execute a user-initiated room control action and apply the confirmed HA response. */
@@ -781,12 +851,39 @@ void worker_task(void *) {
                 next_poll_us = esp_timer_get_time() + poll_interval_us;
                 break;
             case CommandType::SetRotation:
+                sync_display_setting_to_ha("rotation", cmd.value);
                 if (panel_storage_save_rotation(cmd.value)) {
                     ESP_LOGI(tag, "event=rotation_saved degrees=%d rebooting=1", cmd.value);
                     vTaskDelay(pdMS_TO_TICKS(150));
                     esp_restart();
                 }
                 break;
+            case CommandType::SetBrightness: {
+                int bri = cmd.value;
+                if (bri < 10) bri = 10;
+                if (bri > 100) bri = 100;
+                applied_brightness = static_cast<uint8_t>(bri);
+                display_set_brightness(bri);
+                xSemaphoreTake(state_mutex, portMAX_DELAY);
+                shared_snapshot.brightness_pct = static_cast<uint8_t>(bri);
+                ++shared_snapshot.revision;
+                xSemaphoreGive(state_mutex);
+                sync_display_setting_to_ha("brightness", bri);
+                next_poll_us = esp_timer_get_time() + poll_interval_us;
+                break;
+            }
+            case CommandType::SetIdleTimeout: {
+                int sec = cmd.value;
+                if (sec < 15) sec = 15;
+                if (sec > 600) sec = 600;
+                xSemaphoreTake(state_mutex, portMAX_DELAY);
+                shared_snapshot.idle_timeout_s = static_cast<uint16_t>(sec);
+                ++shared_snapshot.revision;
+                xSemaphoreGive(state_mutex);
+                sync_display_setting_to_ha("idle_timeout_s", sec);
+                next_poll_us = esp_timer_get_time() + poll_interval_us;
+                break;
+            }
             case CommandType::SetEnergyPeriod:
                 copy_str(active_energy_period, cmd.arg1);
                 fetch_dashboard(false);
@@ -859,6 +956,8 @@ bool panel_service_start() {
     shared_snapshot = {};
     shared_snapshot.storage_encrypted = panel_storage_is_encrypted();
     shared_snapshot.rotation_degrees = panel_storage_load_rotation();
+    shared_snapshot.brightness_pct = 100;
+    shared_snapshot.idle_timeout_s = 60;
     shared_snapshot.revision = 1;
 
     if (storage_ok && panel_storage_load(active_creds)) {
@@ -956,6 +1055,22 @@ bool panel_set_rotation(int degrees) {
     Command cmd{};
     cmd.type = CommandType::SetRotation;
     cmd.value = degrees;
+    return enqueue(cmd);
+}
+
+bool panel_set_brightness(int percent) {
+    if (percent < 10 || percent > 100) return false;
+    Command cmd{};
+    cmd.type = CommandType::SetBrightness;
+    cmd.value = percent;
+    return enqueue(cmd);
+}
+
+bool panel_set_idle_timeout(int seconds) {
+    if (seconds < 15 || seconds > 600) return false;
+    Command cmd{};
+    cmd.type = CommandType::SetIdleTimeout;
+    cmd.value = seconds;
     return enqueue(cmd);
 }
 

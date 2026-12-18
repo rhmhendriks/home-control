@@ -78,6 +78,63 @@ void text(char (&out)[Size], const char *in) {
     out[length] = '\0';
 }
 
+/** Parse a "#RRGGBB" hex color string into 0xRRGGBB, falling back if invalid. */
+uint32_t parse_hex_color(const char *s, uint32_t fallback) {
+    if (!s || s[0] != '#' || std::strlen(s) != 7) return fallback;
+    uint32_t val = 0;
+    for (int i = 1; i <= 6; ++i) {
+        const char c = s[i];
+        uint32_t d = 0;
+        if (c >= '0' && c <= '9') d = static_cast<uint32_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') d = static_cast<uint32_t>(10 + (c - 'a'));
+        else if (c >= 'A' && c <= 'F') d = static_cast<uint32_t>(10 + (c - 'A'));
+        else return fallback;
+        val = (val << 4) | d;
+    }
+    return val;
+}
+
+/** Decode a HomeWizard-style energy gauge (hero, solar_ring, secondary ring, or bar). */
+bool parse_energy_gauge(const cJSON *node, PanelEnergyGauge &out, uint32_t default_color) {
+    if (!cJSON_IsObject(node)) return false;
+    out = {};
+    text(out.id, value(node, "id"));
+    text(out.name, value(node, "name"));
+    text(out.state, value(node, "state"));
+    text(out.unit, value(node, "unit"));
+    text(out.scope, value(node, "scope"));
+    const cJSON *num = cJSON_GetObjectItemCaseSensitive(node, "numeric");
+    if (cJSON_IsNumber(num)) {
+        out.has_numeric = true;
+        out.numeric = static_cast<float>(num->valuedouble);
+    }
+    const cJSON *goal = cJSON_GetObjectItemCaseSensitive(node, "goal");
+    out.goal = (cJSON_IsNumber(goal) && goal->valuedouble > 0.0) ? static_cast<float>(goal->valuedouble) : 100.0f;
+    const cJSON *prog = cJSON_GetObjectItemCaseSensitive(node, "progress");
+    if (cJSON_IsNumber(prog)) {
+        int p = prog->valueint;
+        if (p < 0) p = 0;
+        if (p > 100) p = 100;
+        out.progress = static_cast<uint8_t>(p);
+    }
+    out.color = parse_hex_color(value(node, "color"), default_color);
+    out.import_color = parse_hex_color(value(node, "import_color"), 0xA855F7);
+    out.export_color = parse_hex_color(value(node, "export_color"), 0x22C55E);
+    out.exporting = flag(node, "exporting");
+    out.enabled = flag(node, "enabled");
+    const cJSON *ti = cJSON_GetObjectItemCaseSensitive(node, "today_import_kwh");
+    if (cJSON_IsNumber(ti)) {
+        out.has_today_import = true;
+        out.today_import_kwh = static_cast<float>(ti->valuedouble);
+    }
+    const cJSON *te = cJSON_GetObjectItemCaseSensitive(node, "today_export_kwh");
+    if (cJSON_IsNumber(te)) {
+        out.has_today_export = true;
+        out.today_export_kwh = static_cast<float>(te->valuedouble);
+    }
+    return true;
+}
+
 /** Decode one entity, including optional light capabilities and state attributes. */
 bool entity(const cJSON *node, PanelEntity &out) {
     if (!cJSON_IsObject(node)) return false;
@@ -236,6 +293,37 @@ bool panel_parse_dashboard(const char *body, PanelSnapshot &out) {
     text(out.display_name, name);
     text(out.area, area);
 
+    // Optional synced display settings (rotation, brightness, idle timeout) from HA Sidebar.
+    out.has_remote_display = false;
+    out.remote_rotation_degrees = 0;
+    out.brightness_pct = 100;
+    out.idle_timeout_s = 60;
+    const cJSON *disp = cJSON_GetObjectItemCaseSensitive(root.get(), "display");
+    if (cJSON_IsObject(disp)) {
+        out.has_remote_display = true;
+        const cJSON *rot = cJSON_GetObjectItemCaseSensitive(disp, "rotation");
+        if (cJSON_IsNumber(rot)) {
+            const int deg = rot->valueint;
+            if (deg == 0 || deg == 90 || deg == 180 || deg == 270) {
+                out.remote_rotation_degrees = deg;
+            }
+        }
+        const cJSON *bri = cJSON_GetObjectItemCaseSensitive(disp, "brightness");
+        if (cJSON_IsNumber(bri)) {
+            int b = bri->valueint;
+            if (b < 10) b = 10;
+            if (b > 100) b = 100;
+            out.brightness_pct = static_cast<uint8_t>(b);
+        }
+        const cJSON *idle = cJSON_GetObjectItemCaseSensitive(disp, "idle_timeout_s");
+        if (cJSON_IsNumber(idle)) {
+            int s = idle->valueint;
+            if (s < 15) s = 15;
+            if (s > 600) s = 600;
+            out.idle_timeout_s = static_cast<uint16_t>(s);
+        }
+    }
+
     const cJSON *media = cJSON_GetObjectItemCaseSensitive(root.get(), "media_player");
     auto parse_player = [](const cJSON *node, PanelMediaPlayer &mp) -> bool {
         mp = {};
@@ -306,13 +394,46 @@ bool panel_parse_dashboard(const char *body, PanelSnapshot &out) {
         }
     }
 
-    // Optional Energy section (2-6 circles, layout, stats, flow, and up to 8 devices).
+    // Optional Energy section (HomeWizard hero/solar/rings/bars + legacy circles/stats, flow, devices).
     out.energy = {};
-    std::strcpy(out.energy.layout, "auto");
+    std::strcpy(out.energy.layout, "hw_left");
     const cJSON *energy = cJSON_GetObjectItemCaseSensitive(root.get(), "energy");
     if (cJSON_IsObject(energy)) {
         const char *layout = value(energy, "layout");
         if (layout && layout[0]) text(out.energy.layout, layout);
+
+        const cJSON *hero = cJSON_GetObjectItemCaseSensitive(energy, "hero");
+        if (parse_energy_gauge(hero, out.energy.hero, 0xA855F7)) {
+            out.energy.has_hero = true;
+        }
+        const cJSON *solar = cJSON_GetObjectItemCaseSensitive(energy, "solar_ring");
+        parse_energy_gauge(solar, out.energy.solar_ring, 0xF59E0B);
+
+        constexpr uint32_t ring_defaults[5] = {0x38BDF8, 0xF43F5E, 0x34D399, 0xF59E0B, 0xFB923C};
+        const cJSON *rings = cJSON_GetObjectItemCaseSensitive(energy, "rings");
+        if (cJSON_IsArray(rings)) {
+            const cJSON *node = nullptr;
+            cJSON_ArrayForEach(node, rings) {
+                if (out.energy.ring_count == 5) break;
+                const size_t idx = out.energy.ring_count;
+                if (parse_energy_gauge(node, out.energy.rings[idx], ring_defaults[idx])) {
+                    ++out.energy.ring_count;
+                }
+            }
+        }
+
+        constexpr uint32_t bar_defaults[3] = {0xE2E8F0, 0x22C55E, 0xFB923C};
+        const cJSON *bars = cJSON_GetObjectItemCaseSensitive(energy, "bars");
+        if (cJSON_IsArray(bars)) {
+            const cJSON *node = nullptr;
+            cJSON_ArrayForEach(node, bars) {
+                if (out.energy.bar_count == 3) break;
+                const size_t idx = out.energy.bar_count;
+                if (parse_energy_gauge(node, out.energy.bars[idx], bar_defaults[idx])) {
+                    ++out.energy.bar_count;
+                }
+            }
+        }
 
         const cJSON *circles = cJSON_GetObjectItemCaseSensitive(energy, "circles");
         if (cJSON_IsArray(circles)) {

@@ -97,9 +97,38 @@ struct PanelEnergyFlow {
     float water_m3;
 };
 
-/** Energy circles (2-6 + layout), daily stats (0-4), flow, and individual meters (0-20). */
+/** HomeWizard-style proportional energy gauge (hero, optional solar mini-ring, secondary rings, or bars). */
+struct PanelEnergyGauge {
+    char id[129];
+    char name[65];
+    char state[33];
+    char unit[17];
+    char scope[8];
+    float numeric;
+    bool has_numeric;
+    float goal;
+    uint8_t progress;       // 0..100
+    uint32_t color;         // 0xRRGGBB
+    uint32_t import_color;  // 0xRRGGBB (hero)
+    uint32_t export_color;  // 0xRRGGBB (hero)
+    bool exporting;         // true when hero < 0 W
+    bool enabled;           // true when solar_ring is active
+    bool has_today_import;
+    float today_import_kwh;
+    bool has_today_export;
+    float today_export_kwh;
+};
+
+/** Energy hero/solar/rings/bars (HomeWizard ambient), legacy circles/stats, flow, and individual meters (0-20). */
 struct PanelEnergy {
     char layout[16];
+    bool has_hero;
+    PanelEnergyGauge hero;
+    PanelEnergyGauge solar_ring;
+    size_t ring_count;
+    PanelEnergyGauge rings[5];
+    size_t bar_count;
+    PanelEnergyGauge bars[3];
     size_t circle_count;
     PanelEntity circles[6];
     size_t stat_count;
@@ -124,6 +153,10 @@ struct PanelSnapshot {
     bool storage_encrypted;
     bool verify_tls;
     int rotation_degrees;
+    bool has_remote_display;
+    int remote_rotation_degrees;
+    uint8_t brightness_pct;
+    uint16_t idle_timeout_s;
     char display_name[97];
     char area[97];
     bool stale;
@@ -174,8 +207,12 @@ bool panel_wizard_back();
 bool panel_trigger_action(const char *entity_id, const char *action, int value = -1);
 /** Queue an RGB color update for a color-capable light in the display's area. */
 bool panel_trigger_rgb(const char *entity_id, uint8_t r, uint8_t g, uint8_t b);
-/** Persist a new display rotation angle (0, 90, 180, 270) and reboot to apply it. */
+/** Persist a new display rotation angle (0, 90, 180, 270), sync to HA, and reboot to apply it. */
 bool panel_set_rotation(int degrees);
+/** Apply new LCD backlight brightness (10..100%) live and sync to Home Assistant. */
+bool panel_set_brightness(int percent);
+/** Apply new ambient idle timeout (15..600s) and sync to Home Assistant. */
+bool panel_set_idle_timeout(int seconds);
 /** Switch the active Home Assistant Energy period ("day", "week", "month", "year") and refresh. */
 bool panel_set_energy_period(const char *period);
 /** Load paginated Radio Browser (by country/query) or Spotify items into snapshot.media_catalog. */

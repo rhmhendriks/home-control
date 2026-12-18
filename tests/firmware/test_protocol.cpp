@@ -131,5 +131,45 @@ int main() {
     assert(snap.media_catalog_ready && snap.media_catalog_count == 2);
     assert(std::strcmp(snap.media_catalog[0].art, "a1b2c3d4e5f6") == 0);
     assert(snap.media_catalog[0].favorite && !snap.media_catalog[1].favorite);
+
+    // HomeWizard ambient energy gauges (hero export, solar mini-ring, rings, bars) + synced display settings.
+    const char *hw_json = R"JSON({
+        "name": "Woonkamer",
+        "area": "Woonkamer",
+        "display": {"rotation": 90, "brightness": 75, "idle_timeout_s": 120},
+        "widgets": [],
+        "lights": [],
+        "switches": [],
+        "devices": [],
+        "energy": {
+            "layout": "hero_center",
+            "hero": {
+                "id": "sensor.p1", "name": "Energie", "state": "1250", "unit": "W",
+                "numeric": -1250.0, "goal": 5000.0, "progress": 25, "exporting": true,
+                "color": "#22C55E", "import_color": "#A855F7", "export_color": "#22C55E",
+                "today_import_kwh": 14.5, "today_export_kwh": 11.8
+            },
+            "solar_ring": {
+                "enabled": true, "id": "sensor.pv", "name": "Zon", "state": "2100", "unit": "W",
+                "numeric": 2100.0, "goal": 3000.0, "progress": 70, "color": "#F59E0B"
+            },
+            "rings": [
+                {"id": "sensor.water", "name": "Water", "state": "315", "unit": "L", "scope": "day", "numeric": 315.0, "goal": 500.0, "progress": 63, "color": "#38BDF8"},
+                {"id": "sensor.gas", "name": "Gas", "state": "8.40", "unit": "m³", "scope": "day", "numeric": 8.4, "goal": 10.0, "progress": 84, "color": "#F43F5E"}
+            ],
+            "bars": [
+                {"id": "sensor.cost", "name": "Kosten", "state": "12.67", "unit": "€", "scope": "day", "numeric": 12.67, "goal": 20.0, "progress": 63, "color": "#E2E8F0"}
+            ]
+        }
+    })JSON";
+    assert(panel_parse_dashboard(hw_json, snap));
+    assert(snap.has_remote_display && snap.remote_rotation_degrees == 90);
+    assert(snap.brightness_pct == 75 && snap.idle_timeout_s == 120);
+    assert(std::strcmp(snap.energy.layout, "hero_center") == 0);
+    assert(snap.energy.has_hero && snap.energy.hero.exporting && snap.energy.hero.progress == 25);
+    assert(snap.energy.hero.color == 0x22C55E && snap.energy.hero.has_today_export && snap.energy.hero.today_export_kwh > 11.7f);
+    assert(snap.energy.solar_ring.enabled && snap.energy.solar_ring.progress == 70 && snap.energy.solar_ring.color == 0xF59E0B);
+    assert(snap.energy.ring_count == 2 && snap.energy.rings[0].progress == 63 && snap.energy.rings[1].color == 0xF43F5E);
+    assert(snap.energy.bar_count == 1 && snap.energy.bars[0].progress == 63);
     return 0;
 }

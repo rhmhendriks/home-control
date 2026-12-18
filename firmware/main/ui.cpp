@@ -11,7 +11,7 @@
 #include <cstring>
 
 namespace {
-constexpr uint32_t idle_ms = 60000;
+constexpr uint32_t default_idle_ms = 60000;
 constexpr uint32_t col_bg = 0x101114;
 constexpr uint32_t col_nav = 0x151619;
 constexpr uint32_t col_card = 0x1A1D22;
@@ -1031,12 +1031,26 @@ void refresh_home(lv_event_t *) {
     last_touch = lv_tick_get();
 }
 
-/** Persist a new screen orientation (0, 90, 180, 270) and reboot into it. */
+/** Persist a new screen orientation (0, 90, 180, 270), sync to HA, and reboot into it. */
 void select_rotation(lv_event_t *event) {
     const int degrees = static_cast<int>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
     if (degrees == snapshot.rotation_degrees) return;
     if (status_label) lv_label_set_text(status_label, "Schermstand opslaan en herstarten...");
     panel_set_rotation(degrees);
+    last_touch = lv_tick_get();
+}
+
+/** Update display backlight brightness (10..100%) live and sync to HA. */
+void select_brightness(lv_event_t *event) {
+    const int pct = static_cast<int>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
+    panel_set_brightness(pct);
+    last_touch = lv_tick_get();
+}
+
+/** Update ambient idle timeout (seconds) live and sync to HA. */
+void select_idle_timeout(lv_event_t *event) {
+    const int sec = static_cast<int>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
+    panel_set_idle_timeout(sec);
     last_touch = lv_tick_get();
 }
 
@@ -1800,40 +1814,139 @@ void format_watts(bool has, float val, char *out, size_t cap) {
     std::snprintf(out, cap, "%.0f W", static_cast<double>(val));
 }
 
-/** Render a single circular Energy node (HomeWizard style for Ambient screen). */
-lv_obj_t *energy_circle(lv_obj_t *parent, int diameter, uint32_t accent,
-                        const char *value_str, const char *label_str,
-                        const char *sub_str, bool bubble) {
-    lv_obj_t *gauge = lv_obj_create(parent);
-    clear_box(gauge);
-    lv_obj_set_size(gauge, diameter, diameter);
-    lv_obj_set_style_bg_color(gauge, lv_color_hex(0x141518), 0);
-    lv_obj_set_style_bg_opa(gauge, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(gauge, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_border_width(gauge, 3, 0);
-    lv_obj_set_style_border_color(gauge, lv_color_hex(accent), 0);
-    if (bubble) lv_obj_set_event_bubble(gauge, true);
+/** Blend an accent hex color with dark matte #0E1013 (~24%) for authentic HomeWizard dark arc tracks. */
+uint32_t hw_tint_track(uint32_t hex) {
+    const uint32_t r = (((hex >> 16) & 0xFFu) * 24u + 0x0Eu * 76u) / 100u;
+    const uint32_t g = (((hex >> 8) & 0xFFu) * 24u + 0x10u * 76u) / 100u;
+    const uint32_t b = ((hex & 0xFFu) * 24u + 0x13u * 76u) / 100u;
+    return (r << 16) | (g << 8) | b;
+}
 
-    const lv_font_t *val_font = diameter >= 176 ? &ui_font_24 : (diameter >= 140 ? &ui_font_20 : &ui_font_16);
-    lv_obj_t *val_lbl = text(gauge, value_str, val_font, col_text);
-    lv_obj_set_width(val_lbl, diameter - 20);
-    lv_obj_set_style_text_align(val_lbl, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(val_lbl, LV_LABEL_LONG_DOT);
-    lv_obj_align(val_lbl, LV_ALIGN_CENTER, 0, sub_str && sub_str[0] ? -18 : -12);
+lv_point_precise_t solar_dotted_pts[2];
 
-    lv_obj_t *name_lbl = text(gauge, label_str, &ui_font_14, col_muted);
-    lv_obj_set_width(name_lbl, diameter - 24);
-    lv_obj_set_style_text_align(name_lbl, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_DOT);
-    lv_obj_align(name_lbl, LV_ALIGN_CENTER, 0, sub_str && sub_str[0] ? 10 : 16);
+/** Render a HomeWizard-style proportional circular arc gauge at an exact center (cx, cy). */
+void hw_arc_gauge(lv_obj_t *stage, int cx, int cy, int diameter, int arc_width,
+                  uint32_t accent, uint8_t progress_pct,
+                  const char *value_str, const char *unit_str,
+                  const char *top_label, bool is_hero, bool is_mini) {
+    lv_obj_t *box = lv_obj_create(stage);
+    clear_box(box);
+    lv_obj_set_size(box, diameter, diameter);
+    lv_obj_set_pos(box, cx - diameter / 2, cy - diameter / 2);
+    lv_obj_set_event_bubble(box, true);
 
-    if (sub_str && sub_str[0]) {
-        lv_obj_t *sub_lbl = text(gauge, sub_str, &ui_font_14, accent);
-        lv_obj_set_width(sub_lbl, diameter - 32);
-        lv_obj_set_style_text_align(sub_lbl, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_align(sub_lbl, LV_ALIGN_CENTER, 0, 32);
+    lv_obj_t *arc = lv_arc_create(box);
+    lv_obj_set_size(arc, diameter, diameter);
+    lv_obj_center(arc);
+    lv_arc_set_bg_angles(arc, 0, 360);
+    lv_arc_set_rotation(arc, 270);
+    lv_arc_set_range(arc, 0, 100);
+    lv_arc_set_value(arc, progress_pct > 100 ? 100 : progress_pct);
+    lv_obj_remove_style(arc, nullptr, LV_PART_KNOB);
+    lv_obj_set_clickable(arc, false);
+    lv_obj_set_event_bubble(arc, true);
+
+    lv_obj_set_style_arc_color(arc, lv_color_hex(hw_tint_track(accent)), LV_PART_MAIN);
+    lv_obj_set_style_arc_width(arc, arc_width, LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(arc, LV_OPA_COVER, LV_PART_MAIN);
+
+    lv_obj_set_style_arc_color(arc, lv_color_hex(accent), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_width(arc, arc_width, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(arc, true, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_opa(arc, progress_pct > 0 ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_INDICATOR);
+
+    if (top_label && top_label[0] && !is_hero) {
+        lv_obj_t *tl = text(box, top_label, &ui_font_14, col_muted);
+        lv_obj_set_width(tl, diameter - arc_width * 2 - 12);
+        lv_obj_set_style_text_align(tl, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(tl, LV_LABEL_LONG_DOT);
+        lv_obj_align(tl, LV_ALIGN_CENTER, 0, is_mini ? -22 : -(diameter / 4 - 2));
+        lv_obj_set_event_bubble(tl, true);
     }
-    return gauge;
+
+    const lv_font_t *val_font = is_hero ? &ui_font_28 : (is_mini ? &ui_font_16 : (diameter >= 152 ? &ui_font_24 : &ui_font_20));
+    lv_obj_t *vl = text(box, value_str && value_str[0] ? value_str : "--", val_font, col_text);
+    lv_obj_set_width(vl, diameter - arc_width * 2 - 8);
+    lv_obj_set_style_text_align(vl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(vl, LV_LABEL_LONG_DOT);
+    lv_obj_align(vl, LV_ALIGN_CENTER, 0, is_hero ? -8 : (is_mini ? -1 : -2));
+    lv_obj_set_event_bubble(vl, true);
+
+    if (unit_str && unit_str[0]) {
+        const lv_font_t *unit_font = is_hero ? &ui_font_20 : &ui_font_14;
+        lv_obj_t *ul = text(box, unit_str, unit_font, accent);
+        lv_obj_set_width(ul, diameter - arc_width * 2 - 12);
+        lv_obj_set_style_text_align(ul, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_align(ul, LV_ALIGN_CENTER, 0, is_hero ? 26 : (is_mini ? 18 : (diameter / 5)));
+        lv_obj_set_event_bubble(ul, true);
+    }
+}
+
+/** Draw the HomeWizard dotted connector line between the Hero circle and the diagonal Solar mini-circle. */
+void hw_solar_dotted_line(lv_obj_t *stage, int hx, int hy, int hr, int sx, int sy, int sr, uint32_t color) {
+    const float dx = static_cast<float>(sx - hx);
+    const float dy = static_cast<float>(sy - hy);
+    const float dist = std::sqrt(dx * dx + dy * dy);
+    if (dist < 1.0f) return;
+    const float ux = dx / dist;
+    const float uy = dy / dist;
+    solar_dotted_pts[0] = {
+        static_cast<lv_value_precise_t>(hx + ux * static_cast<float>(hr + 6)),
+        static_cast<lv_value_precise_t>(hy + uy * static_cast<float>(hr + 6)),
+    };
+    solar_dotted_pts[1] = {
+        static_cast<lv_value_precise_t>(sx - ux * static_cast<float>(sr + 6)),
+        static_cast<lv_value_precise_t>(sy - uy * static_cast<float>(sr + 6)),
+    };
+    lv_obj_t *line = lv_line_create(stage);
+    lv_line_set_points(line, solar_dotted_pts, 2);
+    lv_obj_set_style_line_color(line, lv_color_hex(color), 0);
+    lv_obj_set_style_line_width(line, 3, 0);
+    lv_obj_set_style_line_dash_width(line, 6, 0);
+    lv_obj_set_style_line_dash_gap(line, 6, 0);
+    lv_obj_set_style_line_rounded(line, true, 0);
+    lv_obj_set_style_line_opa(line, LV_OPA_90, 0);
+    lv_obj_set_event_bubble(line, true);
+}
+
+/** Render a HomeWizard-style right-side / bottom horizontal metric bar row. */
+void hw_metric_bar(lv_obj_t *parent, const PanelEnergyGauge &g, int width) {
+    lv_obj_t *item = column(parent, width, LV_SIZE_CONTENT, 4);
+    lv_obj_set_event_bubble(item, true);
+
+    lv_obj_t *top = row(item, width, LV_SIZE_CONTENT, 6);
+    lv_obj_set_flex_align(top, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_event_bubble(top, true);
+    lv_obj_t *lbl = text(top, g.name[0] ? g.name : g.id, &ui_font_14, col_muted);
+    lv_obj_set_flex_grow(lbl, 1);
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_event_bubble(lbl, true);
+
+    char vbuf[48];
+    if (g.state[0]) {
+        std::snprintf(vbuf, sizeof(vbuf), "%s", g.state);
+        to_dutch_decimal(vbuf);
+    } else {
+        std::snprintf(vbuf, sizeof(vbuf), "--");
+    }
+    lv_obj_t *val_row = row(top, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 4);
+    lv_obj_set_flex_align(val_row, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_END);
+    lv_obj_set_event_bubble(val_row, true);
+    text(val_row, vbuf, &ui_font_24, col_text);
+    if (g.unit[0]) text(val_row, g.unit, &ui_font_14, g.color);
+
+    lv_obj_t *bar = lv_bar_create(item);
+    lv_obj_set_size(bar, width, 8);
+    lv_bar_set_range(bar, 0, 100);
+    lv_bar_set_value(bar, g.progress > 100 ? 100 : g.progress, LV_ANIM_OFF);
+    lv_obj_set_style_radius(bar, 4, LV_PART_MAIN);
+    lv_obj_set_style_radius(bar, 4, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(hw_tint_track(g.color)), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(g.color), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_clickable(bar, false);
+    lv_obj_set_event_bubble(bar, true);
 }
 
 /** Draw one styled line on the 5-node HA Energieverdeling canvas. */
@@ -2634,162 +2747,341 @@ void media_page(lv_obj_t *body, bool portrait) {
     }
 }
 
-/** Render the ambient screen with configurable 2-6 Energy circles, layouts, daily stats, 2 favorites, and active lockscreen media. */
+/** Render the HomeWizard-inspired Ambient screen with hero Energy ring, optional solar mini-ring, 0-5 rings, bars, favorites, and lockscreen media. */
 void ambient(lv_obj_t *body, bool portrait) {
     lv_obj_set_clickable(body, true);
     lv_obj_add_event_cb(body, select_page, LV_EVENT_CLICKED,
                         reinterpret_cast<void *>(static_cast<uintptr_t>(Page::Home)));
     lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100), 10);
-    lv_obj_set_style_pad_all(content, 24, 0);
+    lv_obj_set_style_pad_all(content, 18, 0);
     lv_obj_set_event_bubble(content, true);
 
-    lv_obj_t *header = lv_obj_create(content);
-    clear_box(header);
-    lv_obj_set_size(header, LV_PCT(100), 86);
-    lv_obj_set_flex_flow(header, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(header, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
-                          LV_FLEX_ALIGN_CENTER);
+    // Compact top ambient bar: room/display name + top climate widgets (e.g. temp & humidity).
+    lv_obj_t *header = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
+    lv_obj_set_flex_align(header, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_event_bubble(header, true);
-    lv_obj_t *clock = column(header, LV_PCT(33), LV_SIZE_CONTENT, 4);
-    lv_obj_t *agenda = column(header, LV_PCT(34), LV_SIZE_CONTENT, 4);
-    lv_obj_t *weather = column(header, LV_PCT(26), LV_SIZE_CONTENT, 4);
-    lv_obj_t *const sections[] = {clock, agenda, weather};
-    for (lv_obj_t *section : sections) {
-        lv_obj_set_event_bubble(section, true);
-    }
-    text(clock, "--:--", &ui_font_28);
-    text(clock, "Datum onbekend", &ui_font_14, col_muted);
-    text(agenda, "Agenda", &ui_font_20);
-    text(agenda, "Niet beschikbaar", &ui_font_14, col_muted);
-    text(weather, "-- °C", &ui_font_24);
-    text(weather, "Buitenweer onbekend", &ui_font_14, col_muted);
 
-    // Show configured room top widgets (e.g. temperature & humidity) cleanly on ambient line if available.
-    char climate_line[340] = "Binnenklimaat: -- °C  ·  -- %";
+    char title_buf[128];
+    std::snprintf(title_buf, sizeof(title_buf), "%s",
+                  snapshot.display_name[0] ? snapshot.display_name : "Home Control");
+    text(header, title_buf, &ui_font_20, col_text);
+
+    char climate_line[260] = "";
     size_t w_shown = 0;
-    char w_parts[2][160]{};
+    char w_parts[2][120]{};
     for (size_t i = 0; i < snapshot.entity_count && i < 72 && w_shown < 2; ++i) {
         if (snapshot.groups[i] != PanelGroup::Widget) continue;
         char vb[48];
         format_state(snapshot.entities[i], vb, sizeof(vb));
-        std::snprintf(w_parts[w_shown], sizeof(w_parts[w_shown]), "%.96s: %s", snapshot.entities[i].name, vb);
+        std::snprintf(w_parts[w_shown], sizeof(w_parts[w_shown]), "%.70s %s", snapshot.entities[i].name, vb);
         ++w_shown;
     }
-    if (w_shown == 1) {
-        std::snprintf(climate_line, sizeof(climate_line), "%s", w_parts[0]);
-    } else if (w_shown == 2) {
-        std::snprintf(climate_line, sizeof(climate_line), "%s  ·  %s", w_parts[0], w_parts[1]);
-    }
-    text(content, climate_line, &ui_font_16, col_accent);
+    if (w_shown == 1) std::snprintf(climate_line, sizeof(climate_line), "%s", w_parts[0]);
+    else if (w_shown == 2) std::snprintf(climate_line, sizeof(climate_line), "%s  ·  %s", w_parts[0], w_parts[1]);
+    if (climate_line[0]) text(header, climate_line, &ui_font_16, col_accent);
 
-    // Dynamic 2..6 energy circles with configurable layout (auto, single_row, grid_2, grid_3).
-    lv_obj_t *gauges = lv_obj_create(content);
-    clear_box(gauges);
-    lv_obj_set_width(gauges, LV_PCT(100));
-    lv_obj_set_flex_grow(gauges, 1);
-    lv_obj_set_flex_flow(gauges, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(gauges, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER,
-                          LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_event_bubble(gauges, true);
-
-    constexpr uint32_t accents[6] = {0xB4A9D8, 0xE0C38B, 0xC9978A, 0x94C8B7, 0x8CB8D8, 0xD4A5C9};
+    // Prepare HomeWizard Hero, Solar mini-ring, Secondary rings (0..5), and Bars (0..3).
+    // Keep gauge scratch structs static so ambient() never overflows the 4 KiB main/LVGL task stack.
     const PanelEnergy &en = snapshot.energy;
-    const bool has_custom = (en.circle_count >= 2 && en.circle_count <= 6);
-    const unsigned count = has_custom ? static_cast<unsigned>(en.circle_count) : 4u;
-
-    unsigned per_row = 4;
-    if (std::strcmp(en.layout, "single_row") == 0) {
-        per_row = portrait ? (count > 3 ? 3 : count) : count;
-    } else if (std::strcmp(en.layout, "grid_2") == 0) {
-        per_row = 2;
-    } else if (std::strcmp(en.layout, "grid_3") == 0) {
-        per_row = count < 3 ? count : 3;
+    static PanelEnergyGauge hero;
+    hero = {};
+    if (en.has_hero) {
+        hero = en.hero;
     } else {
-        // Auto layout adapts cleanly to circle count & orientation.
-        if (portrait) {
-            per_row = (count >= 5) ? 3 : 2;
-        } else {
-            per_row = (count <= 4) ? count : 3;
+        // Backwards-compatible fallback if HA is still on v0.0.9.
+        hero.goal = 5000.0f;
+        hero.import_color = 0xA855F7;
+        hero.export_color = 0x22C55E;
+        std::strcpy(hero.name, "Energie");
+        std::strcpy(hero.unit, "W");
+        if (en.flow.has_grid_w) {
+            hero.has_numeric = true;
+            hero.numeric = en.flow.grid_w;
+            hero.exporting = en.flow.grid_w < 0.0f;
+            const float abs_w = std::fabs(en.flow.grid_w);
+            std::snprintf(hero.state, sizeof(hero.state), "%.0f", static_cast<double>(abs_w));
+            hero.progress = static_cast<uint8_t>(std::fmin(100.0f, (abs_w / hero.goal) * 100.0f));
+        } else if (en.flow.has_home_w) {
+            hero.has_numeric = true;
+            hero.numeric = en.flow.home_w;
+            std::snprintf(hero.state, sizeof(hero.state), "%.0f", static_cast<double>(en.flow.home_w));
+            hero.progress = static_cast<uint8_t>(std::fmin(100.0f, (en.flow.home_w / hero.goal) * 100.0f));
+        }
+        hero.color = hero.exporting ? hero.export_color : hero.import_color;
+        hero.has_today_import = en.flow.has_grid_kwh;
+        hero.today_import_kwh = en.flow.grid_kwh;
+        hero.has_today_export = en.flow.has_return_kwh;
+        hero.today_export_kwh = en.flow.return_kwh;
+    }
+    const uint32_t hero_col = hero.exporting ? hero.export_color : hero.import_color;
+
+    const PanelEnergyGauge &solar = en.solar_ring;
+    const bool show_solar = solar.enabled;
+
+    static PanelEnergyGauge rings[5];
+    size_t ring_count = en.ring_count;
+    if (ring_count > 5) ring_count = 5;
+    if (ring_count > 0) {
+        for (size_t i = 0; i < ring_count; ++i) rings[i] = en.rings[i];
+    } else if (!en.has_hero && en.circle_count > 0) {
+        constexpr uint32_t pal[5] = {0x38BDF8, 0xF43F5E, 0x34D399, 0xF59E0B, 0xFB923C};
+        for (size_t i = 0; i < en.circle_count && ring_count < 5; ++i) {
+            if (std::strcmp(en.circles[i].unit, "W") == 0 && i == 0) continue;
+            PanelEnergyGauge &dst = rings[ring_count];
+            dst = {};
+            std::snprintf(dst.name, sizeof(dst.name), "%.64s", en.circles[i].name);
+            std::snprintf(dst.state, sizeof(dst.state), "%.32s", en.circles[i].state);
+            std::snprintf(dst.unit, sizeof(dst.unit), "%.16s", en.circles[i].unit);
+            dst.color = pal[ring_count % 5];
+            dst.progress = en.circles[i].state[0] ? 40 : 0;
+            ++ring_count;
         }
     }
-    if (per_row == 0) per_row = 1;
-    const unsigned rows = (count + per_row - 1) / per_row;
 
-    int diameter = 196;
-    if (portrait) {
-        if (per_row >= 3) diameter = 178;
-        else if (rows >= 3) diameter = 166;
-        else diameter = 204;
-    } else {
-        if (rows >= 3) diameter = 132;
-        else if (rows == 2) diameter = 166;
-        else if (per_row >= 6) diameter = 152;
-        else if (per_row == 5) diameter = 174;
-        else if (per_row <= 3) diameter = 216;
-        else diameter = 196;
-    }
+    const int stage_w = portrait ? 764 : 1126;
+    const int stage_h = portrait ? (snapshot.has_active_media ? 810 : 900)
+                                 : (snapshot.has_active_media ? 470 : 560);
 
-    constexpr const char *def_vals[4] = {"-- W", "-- W", "-- W", "-- €"};
-    constexpr const char *def_lbls[4] = {"Verbruik", "Opwek", "Net", "Kosten vandaag"};
+    lv_obj_t *stage = lv_obj_create(content);
+    clear_box(stage);
+    lv_obj_set_size(stage, stage_w, stage_h);
+    lv_obj_set_style_bg_color(stage, lv_color_hex(0x0E1013), 0);
+    lv_obj_set_style_bg_opa(stage, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(stage, 22, 0);
+    lv_obj_set_style_border_width(stage, 1, 0);
+    lv_obj_set_style_border_color(stage, lv_color_hex(0x20242C), 0);
+    lv_obj_set_event_bubble(stage, true);
 
-    for (unsigned first = 0; first < count; first += per_row) {
-        lv_obj_t *r = lv_obj_create(gauges);
-        clear_box(r);
-        lv_obj_set_size(r, LV_PCT(100), diameter + 10);
-        lv_obj_set_flex_flow(r, LV_FLEX_FLOW_ROW);
-        lv_obj_set_flex_align(r, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER,
-                              LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_event_bubble(r, true);
+    auto format_gauge_val = [](const PanelEnergyGauge &g, char *out, size_t cap) {
+        if (!g.state[0]) {
+            std::snprintf(out, cap, "--");
+            return;
+        }
+        std::snprintf(out, cap, "%s", g.state);
+        to_dutch_decimal(out);
+    };
 
-        const unsigned end = (first + per_row < count) ? (first + per_row) : count;
-        for (unsigned i = first; i < end; ++i) {
-            if (has_custom) {
-                char vbuf[64];
-                if (!en.circles[i].state[0]) {
-                    if (en.circles[i].unit[0]) std::snprintf(vbuf, sizeof(vbuf), "-- %s", en.circles[i].unit);
-                    else std::snprintf(vbuf, sizeof(vbuf), "--");
-                } else {
-                    format_state(en.circles[i], vbuf, sizeof(vbuf));
-                    to_dutch_decimal(vbuf);
-                }
-                const char *sub = std::strcmp(en.circles[i].scope, "day") == 0
-                                      ? "Vandaag"
-                                      : (std::strcmp(en.circles[i].scope, "live") == 0 ? "Nu" : "");
-                energy_circle(r, diameter, accents[i % 6], vbuf, en.circles[i].name, sub, true);
-            } else {
-                energy_circle(r, diameter, accents[i % 4], def_vals[i], def_lbls[i], "", true);
+    auto draw_hero_block = [&](int hx, int hy, int h_diam, int solar_dx, int solar_dy) {
+        const int hr = h_diam / 2;
+        if (show_solar) {
+            const int sr_diam = portrait ? 96 : 94;
+            const int sr = sr_diam / 2;
+            int sx = hx + solar_dx;
+            int sy = hy + solar_dy;
+            if (sx - sr < 14) sx = sr + 14;
+            if (sx + sr > stage_w - 14) sx = stage_w - sr - 14;
+            if (sy - sr < 14) sy = sr + 14;
+            hw_solar_dotted_line(stage, hx, hy, hr, sx, sy, sr, solar.color);
+            char sv[32];
+            format_gauge_val(solar, sv, sizeof(sv));
+            hw_arc_gauge(stage, sx, sy, sr_diam, 8, solar.color, solar.progress, sv,
+                         solar.unit[0] ? solar.unit : "W", "Zon", false, true);
+        }
+
+        char hv[32];
+        format_gauge_val(hero, hv, sizeof(hv));
+        hw_arc_gauge(stage, hx, hy, h_diam, h_diam >= 230 ? 18 : 15, hero_col, hero.progress,
+                     hv, hero.unit[0] ? hero.unit : "W", "", true, false);
+
+        // HomeWizard today export/import line directly under Hero circle: ↑11,8  ↓14,5 kWh
+        lv_obj_t *sub_row = row(stage, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 10);
+        lv_obj_set_flex_align(sub_row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_event_bubble(sub_row, true);
+
+        char exp_b[24] = "↑ --";
+        char imp_b[24] = "↓ --";
+        if (hero.has_today_export) {
+            std::snprintf(exp_b, sizeof(exp_b), "↑%.1f", static_cast<double>(hero.today_export_kwh));
+            to_dutch_decimal(exp_b);
+        }
+        if (hero.has_today_import) {
+            std::snprintf(imp_b, sizeof(imp_b), "↓%.1f", static_cast<double>(hero.today_import_kwh));
+            to_dutch_decimal(imp_b);
+        }
+        text(sub_row, exp_b, &ui_font_16, hero.export_color);
+        text(sub_row, imp_b, &ui_font_16, hero.import_color);
+        text(sub_row, "kWh", &ui_font_14, col_muted);
+        lv_obj_update_layout(sub_row);
+        const int sw = lv_obj_get_width(sub_row);
+        lv_obj_set_pos(sub_row, hx - sw / 2, hy + hr + 12);
+    };
+
+    const bool is_center = (std::strcmp(en.layout, "hero_center") == 0);
+    const bool is_top = (std::strcmp(en.layout, "hero_top") == 0);
+    const bool is_even = (std::strcmp(en.layout, "grid_even") == 0 ||
+                          std::strcmp(en.layout, "grid_2") == 0 ||
+                          std::strcmp(en.layout, "grid_3") == 0 ||
+                          std::strcmp(en.layout, "single_row") == 0);
+
+    if (is_center) {
+        const int h_diam = portrait ? 236 : 228;
+        const int hx = stage_w / 2;
+        const int hy = portrait ? (stage_h / 2 - 20) : (stage_h / 2 - 12);
+        draw_hero_block(hx, hy, h_diam, portrait ? 168 : 162, portrait ? -116 : -118);
+
+        const int r_diam = portrait ? (ring_count <= 4 ? 156 : 144) : (ring_count <= 4 ? 152 : 136);
+        const int arc_w = r_diam >= 150 ? 12 : 10;
+        const int p_slots[5][2] = {
+            {152, 138},
+            {stage_w - 152, 138},
+            {152, stage_h - 165},
+            {stage_w - 152, stage_h - 165},
+            {stage_w / 2, stage_h - 92},
+        };
+        const int l_slots[5][2] = {
+            {168, hy - 96},
+            {168, hy + 100},
+            {stage_w - 168, hy - 96},
+            {stage_w - 168, hy + 100},
+            {hx - h_diam / 2 - 96, hy - h_diam / 2 + 12},
+        };
+        for (size_t i = 0; i < ring_count; ++i) {
+            const int rx = portrait ? p_slots[i][0] : l_slots[i][0];
+            const int ry = portrait ? p_slots[i][1] : l_slots[i][1];
+            char rv[32];
+            format_gauge_val(rings[i], rv, sizeof(rv));
+            hw_arc_gauge(stage, rx, ry, r_diam, arc_w, rings[i].color, rings[i].progress,
+                         rv, rings[i].unit, rings[i].name, false, false);
+        }
+    } else if (is_top || (portrait && !is_even)) {
+        // Hero centered at top + rings cleanly arranged below (+ optional bars at bottom in portrait hw_left).
+        const bool show_bars = (portrait && !is_top && en.bar_count > 0);
+        const int h_diam = portrait ? 248 : 206;
+        const int hx = stage_w / 2;
+        const int hy = portrait ? 154 : 120;
+        draw_hero_block(hx, hy, h_diam, portrait ? 186 : 164, portrait ? -68 : -54);
+
+        if (ring_count > 0) {
+            const int cols = portrait ? (ring_count <= 2 ? static_cast<int>(ring_count) : (ring_count <= 4 ? 2 : 3))
+                                      : static_cast<int>(ring_count);
+            const int rows = (static_cast<int>(ring_count) + cols - 1) / cols;
+            const int r_diam = portrait ? (cols >= 3 ? 154 : 172) : (ring_count >= 5 ? 138 : 154);
+            const int arc_w = r_diam >= 160 ? 13 : 11;
+            const int start_y = portrait ? (show_bars ? 412 : 438) : (stage_h - 94);
+            const int row_step = portrait ? (show_bars ? 168 : 196) : 0;
+            for (size_t i = 0; i < ring_count; ++i) {
+                const int row_idx = static_cast<int>(i) / cols;
+                const int col_idx = static_cast<int>(i) % cols;
+                const int in_row = (row_idx == rows - 1) ? (static_cast<int>(ring_count) - row_idx * cols) : cols;
+                const int cell_w = (stage_w - 48) / in_row;
+                const int rx = 24 + cell_w * col_idx + cell_w / 2;
+                const int ry = start_y + row_idx * row_step;
+                char rv[32];
+                format_gauge_val(rings[i], rv, sizeof(rv));
+                hw_arc_gauge(stage, rx, ry, r_diam, arc_w, rings[i].color, rings[i].progress,
+                             rv, rings[i].unit, rings[i].name, false, false);
             }
         }
-    }
+        if (show_bars) {
+            lv_obj_t *brow = row(stage, stage_w - 48, LV_SIZE_CONTENT, 16);
+            lv_obj_set_flex_align(brow, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_set_pos(brow, 24, stage_h - 92);
+            lv_obj_set_event_bubble(brow, true);
+            const int bw = ((stage_w - 48) - static_cast<int>(en.bar_count - 1) * 16) / static_cast<int>(en.bar_count);
+            for (size_t b = 0; b < en.bar_count && b < 3; ++b) {
+                hw_metric_bar(brow, en.bars[b], bw);
+            }
+        }
+    } else if (is_even) {
+        // Equal-sized proportional arc circles (Hero + secondary rings).
+        static PanelEnergyGauge all[6];
+        all[0] = hero;
+        all[0].color = hero_col;
+        if (!all[0].name[0]) std::strcpy(all[0].name, hero.exporting ? "Teruglevering" : "Energie");
+        size_t total = 1;
+        for (size_t i = 0; i < ring_count && total < 6; ++i) all[total++] = rings[i];
 
-    // Extra daily stats bar (up to 4 configured stats, or automatic HA Energy summary).
-    if (en.stat_count > 0) {
-        lv_obj_t *sbar = row(content, LV_PCT(100), LV_SIZE_CONTENT, 8);
-        lv_obj_set_flex_align(sbar, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_event_bubble(sbar, true);
-        for (size_t i = 0; i < en.stat_count && i < 4; ++i) {
-            lv_obj_t *sc = column(sbar, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 2);
-            lv_obj_set_flex_align(sc, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-            lv_obj_set_event_bubble(sc, true);
-            char vbuf[64];
-            format_state(en.stats[i], vbuf, sizeof(vbuf));
-            to_dutch_decimal(vbuf);
-            text(sc, en.stats[i].name, &ui_font_14, col_muted);
-            text(sc, vbuf, &ui_font_20, col_text);
+        const int cols = portrait ? 2 : (total <= 3 ? static_cast<int>(total) : (total == 4 ? 2 : 3));
+        const int rows = (static_cast<int>(total) + cols - 1) / cols;
+        const int cell_w = (stage_w - 40) / cols;
+        const int cell_h = (stage_h - 40) / rows;
+        int diam = (cell_w < cell_h ? cell_w : cell_h) - 26;
+        if (diam > 210) diam = 210;
+        if (diam < 130) diam = 130;
+        for (size_t i = 0; i < total; ++i) {
+            const int r_idx = static_cast<int>(i) / cols;
+            const int c_idx = static_cast<int>(i) % cols;
+            const int in_row = (r_idx == rows - 1) ? (static_cast<int>(total) - r_idx * cols) : cols;
+            const int rw = (stage_w - 40) / in_row;
+            const int cx = 20 + rw * c_idx + rw / 2;
+            const int cy = 20 + cell_h * r_idx + cell_h / 2;
+            char vbuf[32];
+            format_gauge_val(all[i], vbuf, sizeof(vbuf));
+            hw_arc_gauge(stage, cx, cy, diam, 13, all[i].color, all[i].progress,
+                         vbuf, all[i].unit, all[i].name, false, false);
         }
     } else {
-        const PanelEnergyFlow &fl = en.flow;
-        char b_home[24], b_sol[24], b_ret[24], b_gas[24], line[160];
-        format_dutch_metric(fl.has_home_kwh, fl.home_kwh, "kWh", false, b_home, sizeof(b_home));
-        format_dutch_metric(fl.has_solar_kwh, fl.solar_kwh, "kWh", false, b_sol, sizeof(b_sol));
-        format_dutch_metric(fl.has_return_kwh, fl.return_kwh, "kWh", false, b_ret, sizeof(b_ret));
-        format_dutch_metric(fl.has_gas_m3, fl.gas_m3, "m³", true, b_gas, sizeof(b_gas));
-        std::snprintf(line, sizeof(line), "Verbruik %s  ·  Opwek %s  ·  Terug %s  ·  Gas %s",
-                      b_home, b_sol, b_ret, b_gas);
-        text(content, line, &ui_font_14, col_muted);
+        // Default: hw_left (HomeWizard Energy Display classic in Landscape!).
+        const bool has_bars = en.bar_count > 0;
+        const int h_diam = has_bars ? 242 : 260;
+        const int hx = has_bars ? 210 : 250;
+        const int hy = stage_h / 2 - 14;
+        draw_hero_block(hx, hy, h_diam, has_bars ? 162 : 176, -124);
+
+        const int zone_x = has_bars ? 430 : 480;
+        const int zone_w = has_bars ? 340 : (stage_w - 510);
+        if (ring_count == 1) {
+            char rv[32];
+            format_gauge_val(rings[0], rv, sizeof(rv));
+            hw_arc_gauge(stage, zone_x + zone_w / 2, stage_h / 2, 184, 14, rings[0].color,
+                         rings[0].progress, rv, rings[0].unit, rings[0].name, false, false);
+        } else if (ring_count == 2) {
+            const int d2 = has_bars ? 164 : 182;
+            if (has_bars) {
+                // Exact HomeWizard photo: 2 stacked rings in middle column + 3 metric bars on right!
+                for (size_t i = 0; i < 2; ++i) {
+                    char rv[32];
+                    format_gauge_val(rings[i], rv, sizeof(rv));
+                    hw_arc_gauge(stage, zone_x + zone_w / 2,
+                                 i == 0 ? (stage_h / 2 - 102) : (stage_h / 2 + 102),
+                                 d2, 13, rings[i].color, rings[i].progress, rv, rings[i].unit,
+                                 rings[i].name, false, false);
+                }
+            } else {
+                for (size_t i = 0; i < 2; ++i) {
+                    char rv[32];
+                    format_gauge_val(rings[i], rv, sizeof(rv));
+                    hw_arc_gauge(stage, zone_x + (zone_w / 2) * static_cast<int>(i) + zone_w / 4,
+                                 stage_h / 2, d2, 14, rings[i].color, rings[i].progress, rv,
+                                 rings[i].unit, rings[i].name, false, false);
+                }
+            }
+        } else if (ring_count >= 3) {
+            const int cols = has_bars ? 2 : (ring_count <= 4 ? 2 : 3);
+            const int rows = (static_cast<int>(ring_count) + cols - 1) / cols;
+            const int r_diam = has_bars ? (ring_count >= 4 ? 132 : 144) : (ring_count >= 5 ? 148 : 162);
+            const int arc_w = r_diam >= 150 ? 12 : 10;
+            const int row_gap = rows > 1 ? (r_diam + 30) : 0;
+            const int base_y = stage_h / 2 - ((rows - 1) * row_gap) / 2;
+            for (size_t i = 0; i < ring_count; ++i) {
+                const int r_idx = static_cast<int>(i) / cols;
+                const int c_idx = static_cast<int>(i) % cols;
+                const int in_row = (r_idx == rows - 1) ? (static_cast<int>(ring_count) - r_idx * cols) : cols;
+                const int cw = zone_w / in_row;
+                const int rx = zone_x + cw * c_idx + cw / 2;
+                const int ry = base_y + r_idx * row_gap;
+                char rv[32];
+                format_gauge_val(rings[i], rv, sizeof(rv));
+                hw_arc_gauge(stage, rx, ry, r_diam, arc_w, rings[i].color, rings[i].progress,
+                             rv, rings[i].unit, rings[i].name, false, false);
+            }
+        }
+
+        if (has_bars) {
+            const int bx = stage_w - 306;
+            const int bw = 276;
+            lv_obj_t *bcol = column(stage, bw, LV_SIZE_CONTENT, 28);
+            lv_obj_set_event_bubble(bcol, true);
+            for (size_t b = 0; b < en.bar_count && b < 3; ++b) {
+                hw_metric_bar(bcol, en.bars[b], bw);
+            }
+            lv_obj_update_layout(bcol);
+            const int bh = lv_obj_get_height(bcol);
+            lv_obj_set_pos(bcol, bx, (stage_h - bh) / 2);
+        }
     }
 
-    // 2 favorite individual energy meters (read-only on ambient, editable on Energy -> Apparaten).
+    // 2 favorite individual energy meters (editable on Energy -> Apparaten or HA Sidebar).
     lv_obj_t *fav_row = row(content, LV_PCT(100), LV_SIZE_CONTENT, 16);
     lv_obj_set_flex_align(fav_row, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_event_bubble(fav_row, true);
@@ -2804,7 +3096,7 @@ void ambient(lv_obj_t *body, bool portrait) {
         ++fav_shown;
     }
     if (fav_shown == 0) {
-        text(fav_row, "Favoriet 1: -- W  ·  Favoriet 2: -- W", &ui_font_14, col_muted);
+        text(fav_row, "Kies tot 2 favoriete apparaten via Energie of het HA zijmenu", &ui_font_14, col_muted);
     }
 
     // Active lockscreen media bar (matching prototype/app.js ambient mediaBar with tik-popups).
@@ -2908,6 +3200,42 @@ void placeholder(lv_obj_t *body) {
                                reinterpret_cast<void *>(static_cast<uintptr_t>(o.deg)), active);
         lv_obj_set_width(btn, LV_SIZE_CONTENT);
         lv_obj_set_style_pad_hor(btn, 18, 0);
+    }
+
+    // Backlight brightness & ambient timeout (synced bidirectionally with Home Assistant Sidebar).
+    lv_obj_t *disp_card = column(content, LV_PCT(100), LV_SIZE_CONTENT, 10);
+    style_card(disp_card);
+    text(disp_card, "Helderheid & Rustscherm (synct met HA)", &ui_font_20, col_accent);
+    char b_lbl[64];
+    std::snprintf(b_lbl, sizeof(b_lbl), "Schermhelderheid: %u%%",
+                  static_cast<unsigned>(snapshot.brightness_pct ? snapshot.brightness_pct : 100));
+    text(disp_card, b_lbl, &ui_font_14, col_muted);
+    lv_obj_t *bri_row = row(disp_card, LV_PCT(100), LV_SIZE_CONTENT, 8);
+    constexpr int bri_opts[4] = {25, 50, 75, 100};
+    for (int bp : bri_opts) {
+        char lbl[12];
+        std::snprintf(lbl, sizeof(lbl), "%d%%", bp);
+        const bool active = (snapshot.brightness_pct == bp);
+        lv_obj_t *btn = button(bri_row, lbl, select_brightness,
+                               reinterpret_cast<void *>(static_cast<uintptr_t>(bp)), active);
+        lv_obj_set_width(btn, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_hor(btn, 20, 0);
+    }
+
+    char t_lbl[72];
+    std::snprintf(t_lbl, sizeof(t_lbl), "Terug naar rustscherm na: %u sec",
+                  static_cast<unsigned>(snapshot.idle_timeout_s ? snapshot.idle_timeout_s : 60));
+    text(disp_card, t_lbl, &ui_font_14, col_muted);
+    lv_obj_t *to_row = row(disp_card, LV_PCT(100), LV_SIZE_CONTENT, 8);
+    constexpr int to_opts[4] = {30, 60, 120, 300};
+    for (int sec : to_opts) {
+        char lbl[16];
+        std::snprintf(lbl, sizeof(lbl), "%ds", sec);
+        const bool active = (snapshot.idle_timeout_s == sec);
+        lv_obj_t *btn = button(to_row, lbl, select_idle_timeout,
+                               reinterpret_cast<void *>(static_cast<uintptr_t>(sec)), active);
+        lv_obj_set_width(btn, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_hor(btn, 20, 0);
     }
 
     // Pairing info card.
@@ -3049,9 +3377,13 @@ void ui_timer(lv_timer_t *) {
     }
 
     if (snapshot.stage != PanelStage::Ready) return;
+    const uint32_t eff_idle_ms =
+        (snapshot.idle_timeout_s >= 15 && snapshot.idle_timeout_s <= 600)
+            ? static_cast<uint32_t>(snapshot.idle_timeout_s) * 1000u
+            : default_idle_ms;
     if (current != Page::Ambient && !dialog_light_id[0] &&
         active_media_dialog == MediaDialog::None && !media_search_kb_open &&
-        idle_expired(lv_tick_get(), last_touch, idle_ms)) {
+        idle_expired(lv_tick_get(), last_touch, eff_idle_ms)) {
         current = Page::Ambient;
         if (energy_period_idx > 1) {
             energy_period_idx = 1;
