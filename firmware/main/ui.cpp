@@ -61,6 +61,18 @@ int media_page_num = 1;    // 1-based server-side API page
 char media_search_buf[65]{};
 int selected_floor_idx = -1; // -1 = graphical floor picker
 char selected_room_id[65]{};
+bool other_devices_expanded = false; // foldable "Overige apparaten" section
+lv_obj_t *ota_bar_obj = nullptr;
+lv_obj_t *ota_pct_lbl = nullptr;
+lv_obj_t *ota_msg_lbl = nullptr;
+bool ota_overlay_mounted = false;
+int selected_alarm_idx = 0;
+char alarm_pin_buf[12]{};
+char alarm_pending_action[24]{};
+char alarm_local_msg[96]{};
+lv_image_dsc_t cam_dsc_pool[4]{};
+char cam_dsc_ids[4][129]{};
+int selected_cam_idx = 0;
 bool media_search_kb_open;
 lv_obj_t *media_search_field;
 bool media_catalog_requested;
@@ -169,6 +181,16 @@ void select_page(lv_event_t *event) {
         selected_floor_idx = -1;
         selected_room_id[0] = '\0';
         panel_fetch_rooms();
+    }
+    if (current == Page::Alarm) {
+        alarm_pin_buf[0] = '\0';
+        alarm_pending_action[0] = '\0';
+        alarm_local_msg[0] = '\0';
+        panel_fetch_security();
+    }
+    if (current == Page::Cameras) {
+        selected_cam_idx = 0;
+        panel_fetch_cameras();
     }
     ESP_LOGI("ui", "event=navigate page=%s", page_title(current));
     render();
@@ -1124,6 +1146,22 @@ void select_idle_timeout(lv_event_t *event) {
     last_touch = lv_tick_get();
 }
 
+/** Update display timezone (IANA string) and sync to HA. */
+void select_timezone_cb(lv_event_t *event) {
+    const char *tz = static_cast<const char *>(lv_event_get_user_data(event));
+    if (tz && tz[0]) {
+        panel_set_timezone(tz);
+    }
+    last_touch = lv_tick_get();
+}
+
+/** Toggle the foldable "Overige apparaten" (Stopcontacten, Sensoren, Overigen) section. */
+void toggle_other_devices_cb(lv_event_t *) {
+    other_devices_expanded = !other_devices_expanded;
+    render();
+    last_touch = lv_tick_get();
+}
+
 /** Ask Home Assistant to check GitHub Releases for a newer firmware version. */
 void check_ota_cb(lv_event_t *) {
     if (status_label) lv_label_set_text(status_label, "Controleren op firmware-updates...");
@@ -1822,10 +1860,83 @@ void render_room_body(lv_obj_t *content, bool portrait) {
         }
     }
 
-    // Separate room categories: Licht (capability-based), Schakelaars, Apparaten.
+    // Separate room categories: Licht, Schakelaars, Energie, Media (with cover art), and foldable Overige apparaten.
     light_section(content, portrait);
     entity_section(content, "Schakelaars", PanelGroup::Switch, true, portrait);
-    entity_section(content, "Apparaten", PanelGroup::Device, false, portrait);
+    entity_section(content, "Energie", PanelGroup::Energy, false, portrait);
+
+    // Media players inside this room (with cover art inside each tile!).
+    size_t media_count = 0;
+    for (size_t i = 0; i < total; ++i) {
+        if (groups[i] == PanelGroup::Media) ++media_count;
+    }
+    if (media_count > 0) {
+        text(content, "Media", &ui_font_20, col_text);
+        lv_obj_t *mgrid = lv_obj_create(content);
+        clear_box(mgrid);
+        lv_obj_set_width(mgrid, LV_PCT(100));
+        lv_obj_set_height(mgrid, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(mgrid, LV_FLEX_FLOW_ROW_WRAP);
+        lv_obj_set_style_pad_row(mgrid, 10, 0);
+        lv_obj_set_style_pad_column(mgrid, 10, 0);
+        const int mp_pct = portrait ? 48 : 31;
+        for (size_t i = 0; i < total; ++i) {
+            if (groups[i] != PanelGroup::Media) continue;
+            const PanelEntity &mp = ents[i];
+            const bool is_play = std::strcmp(mp.state, "playing") == 0;
+            lv_obj_t *tile = row(mgrid, LV_PCT(mp_pct), 88, 10);
+            style_card(tile, is_play);
+            lv_obj_set_flex_align(tile, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+            render_art_thumb(tile, mp.art, 56, false);
+
+            lv_obj_t *meta = column(tile, 0, LV_SIZE_CONTENT, 3);
+            lv_obj_set_flex_grow(meta, 1);
+            lv_obj_t *nm = text(meta, mp.name, &ui_font_16, col_text);
+            lv_obj_set_width(nm, LV_PCT(100));
+            lv_label_set_long_mode(nm, LV_LABEL_LONG_DOT);
+            char st_buf[sizeof(mp.title)];
+            if (mp.title[0]) std::snprintf(st_buf, sizeof(st_buf), "%s", mp.title);
+            else format_state(mp, st_buf, sizeof(st_buf));
+            lv_obj_t *sl = text(meta, st_buf, &ui_font_14, is_play ? col_accent : col_muted);
+            lv_obj_set_width(sl, LV_PCT(100));
+            lv_label_set_long_mode(sl, LV_LABEL_LONG_DOT);
+
+            lv_obj_t *pp = button(tile, is_play ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY,
+                                  [](lv_event_t *ev) {
+                                      const auto idx = reinterpret_cast<uintptr_t>(lv_event_get_user_data(ev));
+                                      size_t cnt = 0;
+                                      const PanelGroup *gs = nullptr;
+                                      const PanelEntity *es = active_entities(cnt, gs);
+                                      if (idx < cnt) trigger_active_action(es[idx].id, "media_play_pause");
+                                      last_touch = lv_tick_get();
+                                  },
+                                  reinterpret_cast<void *>(i), is_play);
+            lv_obj_set_size(pp, 44, 42);
+        }
+    }
+
+    // Foldable "Overige apparaten" (Stopcontacten, Sensoren, Overigen).
+    size_t outlet_cnt = 0, sensor_cnt = 0, dev_cnt = 0;
+    for (size_t i = 0; i < total; ++i) {
+        if (groups[i] == PanelGroup::Outlet) ++outlet_cnt;
+        else if (groups[i] == PanelGroup::Sensor) ++sensor_cnt;
+        else if (groups[i] == PanelGroup::Device) ++dev_cnt;
+    }
+    const size_t other_total = outlet_cnt + sensor_cnt + dev_cnt;
+    if (other_total > 0) {
+        char fold_lbl[80];
+        std::snprintf(fold_lbl, sizeof(fold_lbl), "%s Overige apparaten (%zu)",
+                      other_devices_expanded ? LV_SYMBOL_DOWN : LV_SYMBOL_RIGHT, other_total);
+        lv_obj_t *fold_btn = button(content, fold_lbl, toggle_other_devices_cb, nullptr, other_devices_expanded);
+        lv_obj_set_width(fold_btn, LV_PCT(100));
+        lv_obj_set_height(fold_btn, 48);
+        if (other_devices_expanded) {
+            entity_section(content, "Stopcontacten", PanelGroup::Outlet, true, portrait);
+            entity_section(content, "Sensoren", PanelGroup::Sensor, false, portrait);
+            entity_section(content, "Overigen", PanelGroup::Device, false, portrait);
+        }
+    }
 }
 
 /** Render the room-scoped Home screen matching prototype/app.js + docs/ONTWERP.md. */
@@ -3174,29 +3285,60 @@ void ambient(lv_obj_t *body, bool portrait) {
     lv_obj_set_style_pad_all(content, 18, 0);
     lv_obj_set_event_bubble(content, true);
 
-    // Compact top ambient bar: room/display name + top climate widgets (e.g. temp & humidity).
+    // Compact top ambient bar: Live clock & Dutch date, Weather, Agenda & climate widgets.
     lv_obj_t *header = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
     lv_obj_set_flex_align(header, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_event_bubble(header, true);
 
-    char title_buf[128];
-    std::snprintf(title_buf, sizeof(title_buf), "%s",
-                  snapshot.display_name[0] ? snapshot.display_name : "Home Control");
-    text(header, title_buf, &ui_font_20, col_text);
+    lv_obj_t *clk_col = column(header, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 2);
+    lv_obj_set_event_bubble(clk_col, true);
+    text(clk_col, snapshot.ambient.time[0] ? snapshot.ambient.time : "--:--", &ui_font_28, col_text);
+    text(clk_col, snapshot.ambient.date[0] ? snapshot.ambient.date : (snapshot.display_name[0] ? snapshot.display_name : "Home Control"),
+         &ui_font_14, col_muted);
 
-    char climate_line[260] = "";
-    size_t w_shown = 0;
-    char w_parts[2][120]{};
-    for (size_t i = 0; i < snapshot.entity_count && i < 72 && w_shown < 2; ++i) {
-        if (snapshot.groups[i] != PanelGroup::Widget) continue;
-        char vb[48];
-        format_state(snapshot.entities[i], vb, sizeof(vb));
-        std::snprintf(w_parts[w_shown], sizeof(w_parts[w_shown]), "%.70s %s", snapshot.entities[i].name, vb);
-        ++w_shown;
+    if (snapshot.ambient.agenda_count > 0) {
+        lv_obj_t *ag_col = column(header, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 2);
+        lv_obj_set_event_bubble(ag_col, true);
+        for (size_t a = 0; a < snapshot.ambient.agenda_count && a < 2; ++a) {
+            const PanelAgendaItem &it = snapshot.ambient.agenda[a];
+            char line[88];
+            if (!it.all_day && it.start[0]) std::snprintf(line, sizeof(line), "• %s %s", it.start, it.summary);
+            else std::snprintf(line, sizeof(line), "• %s", it.summary);
+            lv_obj_t *al = text(ag_col, line, &ui_font_14, col_text);
+            lv_label_set_long_mode(al, LV_LABEL_LONG_DOT);
+        }
     }
-    if (w_shown == 1) std::snprintf(climate_line, sizeof(climate_line), "%s", w_parts[0]);
-    else if (w_shown == 2) std::snprintf(climate_line, sizeof(climate_line), "%s  ·  %s", w_parts[0], w_parts[1]);
-    if (climate_line[0]) text(header, climate_line, &ui_font_16, col_accent);
+
+    lv_obj_t *right_col = column(header, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 2);
+    lv_obj_set_flex_align(right_col, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_END);
+    lv_obj_set_event_bubble(right_col, true);
+    if (snapshot.ambient.has_weather && snapshot.ambient.weather_temp[0]) {
+        char wb[48];
+        std::snprintf(wb, sizeof(wb), "%s", snapshot.ambient.weather_temp);
+        to_dutch_decimal(wb);
+        text(right_col, wb, &ui_font_24, col_accent);
+        char ws[64];
+        if (snapshot.ambient.weather_range[0]) {
+            std::snprintf(ws, sizeof(ws), "%s · %s", snapshot.ambient.weather_cond, snapshot.ambient.weather_range);
+        } else {
+            std::snprintf(ws, sizeof(ws), "%s", snapshot.ambient.weather_cond);
+        }
+        text(right_col, ws, &ui_font_14, col_muted);
+    } else {
+        char climate_line[220] = "";
+        size_t w_shown = 0;
+        char w_parts[2][100]{};
+        for (size_t i = 0; i < snapshot.entity_count && i < 72 && w_shown < 2; ++i) {
+            if (snapshot.groups[i] != PanelGroup::Widget) continue;
+            char vb[40];
+            format_state(snapshot.entities[i], vb, sizeof(vb));
+            std::snprintf(w_parts[w_shown], sizeof(w_parts[w_shown]), "%.56s %s", snapshot.entities[i].name, vb);
+            ++w_shown;
+        }
+        if (w_shown == 1) std::snprintf(climate_line, sizeof(climate_line), "%s", w_parts[0]);
+        else if (w_shown == 2) std::snprintf(climate_line, sizeof(climate_line), "%s  ·  %s", w_parts[0], w_parts[1]);
+        if (climate_line[0]) text(right_col, climate_line, &ui_font_16, col_accent);
+    }
 
     // Prepare HomeWizard Hero, Solar mini-ring, Secondary rings (0..5), and Bars (0..3).
     // Keep gauge scratch structs static so ambient() never overflows the 4 KiB main/LVGL task stack.
@@ -3656,6 +3798,29 @@ void placeholder(lv_obj_t *body) {
         lv_obj_set_style_pad_hor(btn, 20, 0);
     }
 
+    char tz_lbl[72];
+    std::snprintf(tz_lbl, sizeof(tz_lbl), "Tijdzone: %s",
+                  snapshot.timezone[0] ? snapshot.timezone : "Europe/Amsterdam");
+    text(disp_card, tz_lbl, &ui_font_14, col_muted);
+    lv_obj_t *tz_row = lv_obj_create(disp_card);
+    clear_box(tz_row);
+    lv_obj_set_width(tz_row, LV_PCT(100));
+    lv_obj_set_height(tz_row, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(tz_row, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_style_pad_row(tz_row, 8, 0);
+    lv_obj_set_style_pad_column(tz_row, 8, 0);
+    static constexpr const char *tz_opts[] = {
+        "Europe/Amsterdam", "Europe/Brussels", "Europe/Berlin",
+        "Europe/Paris", "Europe/London", "UTC",
+    };
+    const char *cur_tz = snapshot.timezone[0] ? snapshot.timezone : "Europe/Amsterdam";
+    for (const char *tz : tz_opts) {
+        lv_obj_t *tb = button(tz_row, tz, select_timezone_cb, const_cast<char *>(tz),
+                              std::strcmp(cur_tz, tz) == 0);
+        lv_obj_set_width(tb, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_hor(tb, 14, 0);
+    }
+
     // Firmware & wireless OTA update card (check & start updates directly from the screen).
     lv_obj_t *ota_card = column(content, LV_PCT(100), LV_SIZE_CONTENT, 10);
     style_card(ota_card, snapshot.ota_update_available);
@@ -3716,8 +3881,363 @@ void placeholder(lv_obj_t *body) {
     lv_obj_set_width(reset_btn, LV_PCT(100));
 }
 
+/** Alarm page callbacks (multi-panel Ring & Tuya + mandatory 6-10 digit PIN keypad). */
+void select_alarm_panel_cb(lv_event_t *event) {
+    selected_alarm_idx = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(event)));
+    alarm_local_msg[0] = '\0';
+    render();
+    last_touch = lv_tick_get();
+}
+
+void select_alarm_mode_cb(lv_event_t *event) {
+    const char *act = static_cast<const char *>(lv_event_get_user_data(event));
+    if (act) {
+        std::snprintf(alarm_pending_action, sizeof(alarm_pending_action), "%s", act);
+        alarm_local_msg[0] = '\0';
+        render();
+    }
+    last_touch = lv_tick_get();
+}
+
+void alarm_pin_key_cb(lv_event_t *event) {
+    const auto key = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    const size_t len = std::strlen(alarm_pin_buf);
+    if (key == 10) {
+        if (len > 0) alarm_pin_buf[len - 1] = '\0';
+        alarm_local_msg[0] = '\0';
+    } else if (key == 11) {
+        if (len < 6 || len > 10) {
+            std::snprintf(alarm_local_msg, sizeof(alarm_local_msg), "Voer 6 tot 10 cijfers in.");
+        } else if (!alarm_pending_action[0]) {
+            std::snprintf(alarm_local_msg, sizeof(alarm_local_msg), "Kies eerst een alarmstand (Uit/Thuis/Afwezig/Nacht).");
+        } else if (selected_alarm_idx >= 0 && static_cast<size_t>(selected_alarm_idx) < snapshot.security.panel_count) {
+            const char *eid = snapshot.security.panels[selected_alarm_idx].id;
+            panel_alarm_command(eid, alarm_pending_action, alarm_pin_buf);
+            alarm_pin_buf[0] = '\0';
+            std::snprintf(alarm_local_msg, sizeof(alarm_local_msg), "Code controleren...");
+        }
+    } else if (key <= 9 && len < 10) {
+        alarm_pin_buf[len] = static_cast<char>('0' + key);
+        alarm_pin_buf[len + 1] = '\0';
+        alarm_local_msg[0] = '\0';
+    }
+    render();
+    last_touch = lv_tick_get();
+}
+
+const char *alarm_state_nl(const char *st) {
+    if (!st || !st[0]) return "Onbekend";
+    if (std::strcmp(st, "disarmed") == 0) return "Uitgeschakeld";
+    if (std::strcmp(st, "armed_home") == 0) return "Thuis";
+    if (std::strcmp(st, "armed_away") == 0) return "Afwezig";
+    if (std::strcmp(st, "armed_night") == 0) return "Nacht";
+    if (std::strcmp(st, "armed_vacation") == 0) return "Vakantie";
+    if (std::strcmp(st, "arming") == 0) return "Inschakelen...";
+    if (std::strcmp(st, "pending") == 0) return "Inloopvertraging";
+    if (std::strcmp(st, "triggered") == 0) return "ALARM!";
+    return st;
+}
+
+/** Render the Beveiliging / Alarm page supporting Ring & Tuya panels with mandatory 6-10 digit PIN. */
+void alarm_page(lv_obj_t *body, bool portrait) {
+    lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100), 14);
+    lv_obj_set_style_pad_all(content, 24, 0);
+    lv_obj_set_scrollable(content, true);
+
+    lv_obj_t *hdr = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
+    lv_obj_set_flex_align(hdr, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_t *hl = row(hdr, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 12);
+    lv_obj_set_flex_align(hl, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    moon_button(hl);
+    text(hl, "Alarm.", &ui_font_28, col_text);
+    lv_obj_t *rb = button(hdr, LV_SYMBOL_REFRESH, [](lv_event_t *) { panel_fetch_security(); last_touch = lv_tick_get(); }, nullptr, false);
+    lv_obj_set_size(rb, 44, 40);
+
+    const PanelSecurityState &sec = snapshot.security;
+    if (sec.loading && !sec.loaded) {
+        text(content, "Alarmpanelen laden (Ring & Tuya)...", &ui_font_16, col_accent);
+        return;
+    }
+    if (sec.panel_count == 0) {
+        lv_obj_t *ec = column(content, LV_PCT(100), LV_SIZE_CONTENT, 8);
+        style_card(ec);
+        text(ec, "Geen alarmpanelen gevonden", &ui_font_20, col_text);
+        text(ec, "Koppel Ring of Tuya Alarm in Home Assistant (alarm_control_panel.*).", &ui_font_14, col_muted);
+        return;
+    }
+
+    if (selected_alarm_idx < 0 || static_cast<size_t>(selected_alarm_idx) >= sec.panel_count) {
+        selected_alarm_idx = 0;
+    }
+
+    // Selector cards for ALL alarm panels (e.g. Ring AND Tuya).
+    lv_obj_t *pgrid = lv_obj_create(content);
+    clear_box(pgrid);
+    lv_obj_set_width(pgrid, LV_PCT(100));
+    lv_obj_set_height(pgrid, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(pgrid, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_style_pad_row(pgrid, 10, 0);
+    lv_obj_set_style_pad_column(pgrid, 10, 0);
+    for (size_t i = 0; i < sec.panel_count && i < 6; ++i) {
+        const PanelAlarmInfo &p = sec.panels[i];
+        const bool sel = (static_cast<int>(i) == selected_alarm_idx);
+        const bool trig = std::strcmp(p.state, "triggered") == 0;
+        lv_obj_t *pc = lv_button_create(pgrid);
+        lv_obj_set_width(pc, LV_PCT(sec.panel_count == 1 ? 100 : (portrait ? 48 : 32)));
+        lv_obj_set_height(pc, LV_SIZE_CONTENT);
+        style_card(pc, sel);
+        lv_obj_set_style_pad_all(pc, 14, 0);
+        lv_obj_set_flex_flow(pc, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_row(pc, 4, 0);
+        lv_obj_add_event_cb(pc, select_alarm_panel_cb, LV_EVENT_CLICKED,
+                            reinterpret_cast<void *>(static_cast<intptr_t>(i)));
+        text(pc, p.name, &ui_font_20, col_text);
+        text(pc, alarm_state_nl(p.state), &ui_font_16, trig ? 0xEF4444 : (sel ? col_accent : col_muted));
+    }
+
+    // Mode selection buttons.
+    const PanelAlarmInfo &ap = sec.panels[selected_alarm_idx];
+    lv_obj_t *mrow = lv_obj_create(content);
+    clear_box(mrow);
+    lv_obj_set_width(mrow, LV_PCT(100));
+    lv_obj_set_height(mrow, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(mrow, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_style_pad_row(mrow, 8, 0);
+    lv_obj_set_style_pad_column(mrow, 8, 0);
+
+    static constexpr struct {
+        const char *label;
+        const char *action;
+        uint8_t mask;
+    } modes[] = {
+        {"Uit", "alarm_disarm", 0},
+        {"Thuis", "alarm_arm_home", 1},
+        {"Afwezig", "alarm_arm_away", 2},
+        {"Nacht", "alarm_arm_night", 4},
+        {"Vakantie", "alarm_arm_vacation", 8},
+    };
+    for (const auto &m : modes) {
+        if (m.mask != 0 && (ap.mode_mask & m.mask) == 0) continue;
+        lv_obj_t *mb = button(mrow, m.label, select_alarm_mode_cb, const_cast<char *>(m.action),
+                              std::strcmp(alarm_pending_action, m.action) == 0);
+        lv_obj_set_width(mb, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_hor(mb, 20, 0);
+    }
+
+    // Mandatory 6-10 digit PIN keypad.
+    lv_obj_t *kp_card = column(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
+    style_card(kp_card, true);
+    lv_obj_set_flex_align(kp_card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    char dots[32]{};
+    const size_t plen = std::strlen(alarm_pin_buf);
+    for (size_t i = 0; i < 10; ++i) {
+        dots[i * 2] = (i < plen) ? '*' : (i < 6 ? '_' : '.');
+        dots[i * 2 + 1] = ' ';
+    }
+    dots[20] = '\0';
+    text(kp_card, dots, &ui_font_28, col_accent);
+
+    char info_line[140];
+    if (alarm_local_msg[0]) {
+        std::snprintf(info_line, sizeof(info_line), "%s", alarm_local_msg);
+    } else if (sec.feedback[0]) {
+        std::snprintf(info_line, sizeof(info_line), "%s", sec.feedback);
+    } else if (sec.user_count == 0) {
+        std::snprintf(info_line, sizeof(info_line), "Voeg eerst een gebruiker (6-10 cijfers) toe in HA.");
+    } else {
+        std::snprintf(info_line, sizeof(info_line), "Verplichte code (6-10 cijfers) · %u gebruiker(s)",
+                      static_cast<unsigned>(sec.user_count));
+    }
+    text(kp_card, info_line, &ui_font_14, sec.feedback_error ? col_warn_text : col_muted);
+
+    lv_obj_t *kp_grid = lv_obj_create(kp_card);
+    clear_box(kp_grid);
+    lv_obj_set_size(kp_grid, 336, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(kp_grid, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_style_pad_row(kp_grid, 8, 0);
+    lv_obj_set_style_pad_column(kp_grid, 8, 0);
+
+    static constexpr struct {
+        const char *lbl;
+        uintptr_t key;
+    } keys[] = {
+        {"1", 1}, {"2", 2}, {"3", 3},
+        {"4", 4}, {"5", 5}, {"6", 6},
+        {"7", 7}, {"8", 8}, {"9", 9},
+        {LV_SYMBOL_BACKSPACE, 10}, {"0", 0}, {LV_SYMBOL_OK, 11},
+    };
+    for (const auto &k : keys) {
+        lv_obj_t *kb = button(kp_grid, k.lbl, alarm_pin_key_cb, reinterpret_cast<void *>(k.key), k.key == 11);
+        lv_obj_set_size(kb, 104, 54);
+    }
+
+    // Open security sensors list.
+    if (sec.sensor_count > 0) {
+        char stitle[64];
+        std::snprintf(stitle, sizeof(stitle), "Sensoren (%u open)", static_cast<unsigned>(sec.open_count));
+        text(content, stitle, &ui_font_20, sec.open_count > 0 ? 0xF59E0B : col_text);
+        lv_obj_t *sgrid = lv_obj_create(content);
+        clear_box(sgrid);
+        lv_obj_set_width(sgrid, LV_PCT(100));
+        lv_obj_set_height(sgrid, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(sgrid, LV_FLEX_FLOW_ROW_WRAP);
+        lv_obj_set_style_pad_row(sgrid, 8, 0);
+        lv_obj_set_style_pad_column(sgrid, 8, 0);
+        for (size_t i = 0; i < sec.sensor_count && i < 16; ++i) {
+            const PanelSecuritySensor &s = sec.sensors[i];
+            lv_obj_t *sc = row(sgrid, LV_PCT(portrait ? 48 : 31), 54, 8);
+            style_card(sc, s.open);
+            lv_obj_set_flex_align(sc, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_t *sn = text(sc, s.name, &ui_font_14, s.open ? col_text : col_muted);
+            lv_obj_set_flex_grow(sn, 1);
+            lv_label_set_long_mode(sn, LV_LABEL_LONG_DOT);
+            text(sc, s.open ? "Open" : "Dicht", &ui_font_14, s.open ? 0xF59E0B : col_accent);
+        }
+    }
+}
+
+/** Render the Camera's page with live 320x180 RGB565 snapshots cached in PSRAM. */
+void cameras_page(lv_obj_t *body, bool portrait) {
+    lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100), 14);
+    lv_obj_set_style_pad_all(content, 24, 0);
+    lv_obj_set_scrollable(content, true);
+
+    lv_obj_t *hdr = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
+    lv_obj_set_flex_align(hdr, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_t *hl = row(hdr, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 12);
+    lv_obj_set_flex_align(hl, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    moon_button(hl);
+    text(hl, "Camera's.", &ui_font_28, col_text);
+    lv_obj_t *rb = button(hdr, LV_SYMBOL_REFRESH, [](lv_event_t *) {
+        panel_fetch_cameras();
+        for (size_t i = 0; i < snapshot.camera_count && i < 4; ++i) {
+            panel_fetch_camera_snap(snapshot.cameras[i].id);
+        }
+        last_touch = lv_tick_get();
+    }, nullptr, false);
+    lv_obj_set_size(rb, 44, 40);
+
+    if (snapshot.cameras_loading && !snapshot.cameras_loaded) {
+        text(content, "Camera's laden...", &ui_font_16, col_accent);
+        return;
+    }
+    if (snapshot.camera_count == 0) {
+        lv_obj_t *ec = column(content, LV_PCT(100), LV_SIZE_CONTENT, 8);
+        style_card(ec);
+        text(ec, "Geen camera's gevonden", &ui_font_20, col_text);
+        text(ec, "Koppel camera.* entiteiten in Home Assistant.", &ui_font_14, col_muted);
+        return;
+    }
+
+    lv_obj_t *cgrid = lv_obj_create(content);
+    clear_box(cgrid);
+    lv_obj_set_width(cgrid, LV_PCT(100));
+    lv_obj_set_height(cgrid, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(cgrid, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_style_pad_row(cgrid, 14, 0);
+    lv_obj_set_style_pad_column(cgrid, 14, 0);
+
+    for (size_t i = 0; i < snapshot.camera_count && i < 4; ++i) {
+        const PanelCameraInfo &c = snapshot.cameras[i];
+        lv_obj_t *card = column(cgrid, portrait ? LV_PCT(100) : 350, LV_SIZE_CONTENT, 8);
+        style_card(card);
+        lv_obj_set_style_pad_all(card, 12, 0);
+        lv_obj_add_event_cb(card, [](lv_event_t *ev) {
+            const auto idx = reinterpret_cast<uintptr_t>(lv_event_get_user_data(ev));
+            if (idx < snapshot.camera_count) panel_fetch_camera_snap(snapshot.cameras[idx].id);
+            last_touch = lv_tick_get();
+        }, LV_EVENT_CLICKED, reinterpret_cast<void *>(i));
+
+        const uint8_t *px = nullptr;
+        uint16_t w = 0, h = 0;
+        if (panel_get_camera_snap(c.id, px, w, h) && px && w > 0 && h > 0) {
+            cam_dsc_pool[i] = {};
+            cam_dsc_pool[i].header.magic = LV_IMAGE_HEADER_MAGIC;
+            cam_dsc_pool[i].header.cf = LV_COLOR_FORMAT_RGB565;
+            cam_dsc_pool[i].header.w = w;
+            cam_dsc_pool[i].header.h = h;
+            cam_dsc_pool[i].header.stride = w * 2;
+            cam_dsc_pool[i].data_size = static_cast<uint32_t>(w) * h * 2;
+            cam_dsc_pool[i].data = px;
+            std::snprintf(cam_dsc_ids[i], sizeof(cam_dsc_ids[i]), "%s", c.id);
+
+            lv_obj_t *img = lv_image_create(card);
+            lv_image_set_src(img, &cam_dsc_pool[i]);
+            lv_obj_set_size(img, 320, 180);
+            lv_obj_set_style_radius(img, 10, 0);
+            lv_obj_set_style_clip_corner(img, true, 0);
+            lv_obj_set_event_bubble(img, true);
+        } else {
+            lv_obj_t *ph = lv_obj_create(card);
+            clear_box(ph);
+            lv_obj_set_size(ph, 320, 180);
+            lv_obj_set_style_bg_color(ph, lv_color_hex(0x14171D), 0);
+            lv_obj_set_style_bg_opa(ph, LV_OPA_COVER, 0);
+            lv_obj_set_style_radius(ph, 10, 0);
+            lv_obj_set_event_bubble(ph, true);
+            lv_obj_t *pl = text(ph, "Tik om snapshot te laden", &ui_font_14, col_muted);
+            lv_obj_center(pl);
+            panel_fetch_camera_snap(c.id);
+        }
+
+        text(card, c.name, &ui_font_16, col_text);
+    }
+}
+
 void render_now() {
     flow_dot_count = 0;
+
+    // Keep the OTA overlay mounted and update widgets in-place so LVGL NEVER flashes blue
+    // by clearing the MIPI-DSI framebuffer repeatedly during flash erase/write!
+    if (snapshot_valid && snapshot.ota_active) {
+        if (!ota_overlay_mounted || !ota_bar_obj) {
+            lv_obj_clean(root);
+            ota_overlay_mounted = true;
+            lv_obj_t *ov = lv_obj_create(root);
+            clear_box(ov);
+            lv_obj_set_size(ov, LV_PCT(100), LV_PCT(100));
+            lv_obj_set_style_bg_color(ov, lv_color_hex(0x0B0D11), 0);
+            lv_obj_set_style_bg_opa(ov, LV_OPA_COVER, 0);
+            lv_obj_set_flex_flow(ov, LV_FLEX_FLOW_COLUMN);
+            lv_obj_set_flex_align(ov, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_set_style_pad_row(ov, 18, 0);
+
+            lv_obj_t *card = column(ov, 540, LV_SIZE_CONTENT, 16);
+            style_card(card, true);
+            lv_obj_set_style_pad_all(card, 28, 0);
+            lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+            char ota_title[64];
+            std::snprintf(ota_title, sizeof(ota_title), "Firmware bijwerken (%s)",
+                          snapshot.ota_version[0] ? snapshot.ota_version : "OTA");
+            text(card, ota_title, &ui_font_24, col_text);
+            ota_msg_lbl = text(card, snapshot.ota_message[0] ? snapshot.ota_message : "Bezig met downloaden...",
+                               &ui_font_16, col_accent);
+
+            ota_bar_obj = lv_bar_create(card);
+            lv_obj_set_size(ota_bar_obj, 460, 14);
+            lv_bar_set_range(ota_bar_obj, 0, 100);
+            lv_bar_set_value(ota_bar_obj, snapshot.ota_progress > 100 ? 100 : snapshot.ota_progress, LV_ANIM_OFF);
+            lv_obj_set_style_radius(ota_bar_obj, 7, LV_PART_MAIN);
+            lv_obj_set_style_radius(ota_bar_obj, 7, LV_PART_INDICATOR);
+            lv_obj_set_style_bg_color(ota_bar_obj, lv_color_hex(0x202630), LV_PART_MAIN);
+            lv_obj_set_style_bg_opa(ota_bar_obj, LV_OPA_COVER, LV_PART_MAIN);
+            lv_obj_set_style_bg_color(ota_bar_obj, lv_color_hex(0x38BDF8), LV_PART_INDICATOR);
+            lv_obj_set_style_bg_opa(ota_bar_obj, LV_OPA_COVER, LV_PART_INDICATOR);
+
+            char pct_txt[24];
+            std::snprintf(pct_txt, sizeof(pct_txt), "%u%%", static_cast<unsigned>(snapshot.ota_progress));
+            ota_pct_lbl = text(card, pct_txt, &ui_font_28, col_text);
+            text(card, "Schakel de stroom niet uit — scherm herstart automatisch.", &ui_font_14, col_muted);
+        }
+        return;
+    }
+
+    ota_overlay_mounted = false;
+    ota_bar_obj = nullptr;
+    ota_pct_lbl = nullptr;
+    ota_msg_lbl = nullptr;
     lv_obj_clean(root);
     status_label = nullptr;
     first_field = nullptr;
@@ -3730,46 +4250,6 @@ void render_now() {
     wifi_list = nullptr;
     keyboard = nullptr;
     media_search_field = nullptr;
-
-    if (snapshot_valid && snapshot.ota_active) {
-        lv_obj_t *ov = lv_obj_create(root);
-        clear_box(ov);
-        lv_obj_set_size(ov, LV_PCT(100), LV_PCT(100));
-        lv_obj_set_style_bg_color(ov, lv_color_hex(0x0B0D11), 0);
-        lv_obj_set_style_bg_opa(ov, LV_OPA_COVER, 0);
-        lv_obj_set_flex_flow(ov, LV_FLEX_FLOW_COLUMN);
-        lv_obj_set_flex_align(ov, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_row(ov, 18, 0);
-
-        lv_obj_t *card = column(ov, 540, LV_SIZE_CONTENT, 16);
-        style_card(card, true);
-        lv_obj_set_style_pad_all(card, 28, 0);
-        lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-
-        char ota_title[64];
-        std::snprintf(ota_title, sizeof(ota_title), "Firmware bijwerken (%s)",
-                      snapshot.ota_version[0] ? snapshot.ota_version : "OTA");
-        text(card, ota_title, &ui_font_24, col_text);
-        text(card, snapshot.ota_message[0] ? snapshot.ota_message : "Bezig met downloaden...",
-             &ui_font_16, col_accent);
-
-        lv_obj_t *bar = lv_bar_create(card);
-        lv_obj_set_size(bar, 460, 14);
-        lv_bar_set_range(bar, 0, 100);
-        lv_bar_set_value(bar, snapshot.ota_progress > 100 ? 100 : snapshot.ota_progress, LV_ANIM_OFF);
-        lv_obj_set_style_radius(bar, 7, LV_PART_MAIN);
-        lv_obj_set_style_radius(bar, 7, LV_PART_INDICATOR);
-        lv_obj_set_style_bg_color(bar, lv_color_hex(0x202630), LV_PART_MAIN);
-        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_MAIN);
-        lv_obj_set_style_bg_color(bar, lv_color_hex(0x38BDF8), LV_PART_INDICATOR);
-        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_INDICATOR);
-
-        char pct_txt[24];
-        std::snprintf(pct_txt, sizeof(pct_txt), "%u%%", static_cast<unsigned>(snapshot.ota_progress));
-        text(card, pct_txt, &ui_font_28, col_text);
-        text(card, "Schakel de stroom niet uit — scherm herstart automatisch.", &ui_font_14, col_muted);
-        return;
-    }
 
     if (snapshot_valid && snapshot.stage != PanelStage::Ready) {
         wizard();
@@ -3831,6 +4311,10 @@ void render_now() {
     } else if (current == Page::Media) {
         media_page(body, portrait);
         render_media_dialog();
+    } else if (current == Page::Alarm) {
+        alarm_page(body, portrait);
+    } else if (current == Page::Cameras) {
+        cameras_page(body, portrait);
     } else {
         placeholder(body);
     }
@@ -3840,9 +4324,27 @@ void render_now() {
 void ui_timer(lv_timer_t *) {
     const PanelStage old_stage = snapshot.stage;
     const uint32_t old_revision = snapshot.revision;
+    const bool old_ota_active = snapshot.ota_active;
+    const uint8_t old_ota_pct = snapshot.ota_progress;
     panel_get_snapshot(snapshot);
     const bool first = !snapshot_valid;
     snapshot_valid = true;
+
+    // Smooth in-place OTA progress updates (no full-screen clear -> zero blue flash!).
+    if (snapshot.ota_active) {
+        if (!old_ota_active || !ota_overlay_mounted) {
+            render();
+        } else if (snapshot.ota_progress != old_ota_pct) {
+            if (ota_bar_obj) lv_bar_set_value(ota_bar_obj, snapshot.ota_progress > 100 ? 100 : snapshot.ota_progress, LV_ANIM_OFF);
+            if (ota_pct_lbl) lv_label_set_text_fmt(ota_pct_lbl, "%u%%", static_cast<unsigned>(snapshot.ota_progress));
+            if (ota_msg_lbl && snapshot.ota_message[0]) lv_label_set_text(ota_msg_lbl, snapshot.ota_message);
+        }
+        return;
+    }
+    if (old_ota_active && !snapshot.ota_active) {
+        render();
+        return;
+    }
 
     if (snapshot.stage != PanelStage::Ready) wizard_seen = true;
     if (!first && old_stage != snapshot.stage && snapshot.stage == PanelStage::Ready && wizard_seen) {
@@ -3857,7 +4359,8 @@ void ui_timer(lv_timer_t *) {
          (snapshot.stage == PanelStage::ProfileSelect ||
           (snapshot.stage == PanelStage::Ready &&
            (current == Page::Ambient || current == Page::Home || current == Page::Rooms ||
-            current == Page::Energy || current == Page::Media || current == Page::More))));
+            current == Page::Energy || current == Page::Media || current == Page::Alarm ||
+            current == Page::Cameras || current == Page::More))));
 
     if (needs_render) {
         if (slider_dragging || media_search_kb_open) {

@@ -225,7 +225,7 @@ bool panel_ota_perform(const char *origin,
             if (total_expected > 0) {
                 uint8_t pct = static_cast<uint8_t>((total_written * 95ULL) / total_expected);
                 if (pct > 95) pct = 95;
-                if (pct >= last_pct + 5 || pct == 95) {
+                if (pct >= last_pct + 10 || pct == 95) {
                     last_pct = pct;
                     if (progress_cb) {
                         char pmsg[64];

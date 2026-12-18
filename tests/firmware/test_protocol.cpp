@@ -211,5 +211,29 @@ int main() {
     assert(panel_parse_room_detail(room_json, rv));
     assert(rv.loaded && std::strcmp(rv.area_id, "kitchen") == 0 && rv.has_media_player);
     assert(rv.entity_count == 4 && rv.groups[2] == PanelGroup::Light && rv.entities[2].brightness == 80);
+
+    // Multi-alarm (Ring & Tuya) security parsing + cameras list parsing.
+    const char *sec_json = R"JSON({
+        "panels": [
+            {"id":"alarm_control_panel.ring","name":"Ring Alarm","state":"disarmed","modes":["armed_home","armed_away"]},
+            {"id":"alarm_control_panel.tuya","name":"Tuya Alarm","state":"armed_night","modes":["armed_home","armed_away","armed_night"]}
+        ],
+        "sensors": [
+            {"id":"binary_sensor.voordeur","name":"Voordeur","device_class":"door","open":true}
+        ],
+        "open_count": 1,
+        "user_count": 3,
+        "last_user": "Ronald"
+    })JSON";
+    PanelSecurityState sec{};
+    assert(panel_parse_security(sec_json, sec));
+    assert(sec.loaded && sec.panel_count == 2 && sec.user_count == 3 && sec.open_count == 1);
+    assert(std::strcmp(sec.panels[0].name, "Ring Alarm") == 0);
+    assert(std::strcmp(sec.panels[1].state, "armed_night") == 0);
+    assert(sec.sensor_count == 1 && sec.sensors[0].open);
+
+    const char *cam_json = R"JSON({"cameras":[{"id":"camera.front","name":"Voordeur","state":"idle"}]})JSON";
+    assert(panel_parse_cameras(cam_json, snap));
+    assert(snap.camera_count == 1 && std::strcmp(snap.cameras[0].id, "camera.front") == 0);
     return 0;
 }

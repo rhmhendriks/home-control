@@ -35,9 +35,14 @@ enum class CommandType : uint8_t {
     RoomActionRgb,
     FetchRooms,
     FetchRoomDetail,
+    FetchSecurity,
+    AlarmCommand,
+    FetchCameras,
+    FetchCameraSnap,
     SetRotation,
     SetBrightness,
     SetIdleTimeout,
+    SetTimezone,
     SetEnergyPeriod,
     FetchMediaCatalog,
     PlayMedia,
@@ -51,6 +56,18 @@ enum class CommandType : uint8_t {
 constexpr size_t art_slots_max = 32;
 constexpr uint16_t art_dim = 80;
 constexpr size_t art_byte_size = static_cast<size_t>(art_dim) * art_dim * 2;
+
+constexpr size_t cam_slots_max = 4;
+constexpr uint16_t cam_snap_w = 320;
+constexpr uint16_t cam_snap_h = 180;
+constexpr size_t cam_snap_bytes = static_cast<size_t>(cam_snap_w) * cam_snap_h * 2;
+
+struct CamSlot {
+    char id[129];
+    bool ready;
+    uint32_t last_used;
+    uint8_t pixels[cam_snap_bytes];
+};
 
 enum class ArtState : uint8_t { Empty, Queued, Ready, Failed };
 struct ArtSlot {
@@ -75,6 +92,8 @@ QueueHandle_t command_queue;
 PanelSnapshot *shared_snapshot_ptr;
 PanelSnapshot *scratch_snapshot_ptr;
 ArtSlot *art_cache;
+CamSlot *cam_cache;
+uint32_t cam_use_clock;
 uint32_t art_use_clock;
 PanelCredentials active_creds{};
 char pending_session[97]{};
@@ -127,7 +146,8 @@ void on_ota_progress(const char *status, uint8_t progress_pct, const char *messa
     shared_snapshot.ota_active = true;
     shared_snapshot.ota_progress = progress_pct;
     if (message && message[0]) copy_str(shared_snapshot.ota_message, message);
-    ++shared_snapshot.revision;
+    // Intentionally do NOT bump revision on every tick: ui_timer() updates the OTA bar in-place
+    // so LVGL never clears/flashes the MIPI-DSI framebuffer blue during flash erase/write!
     xSemaphoreGive(state_mutex);
 
     const bool milestone =
@@ -185,6 +205,8 @@ bool dashboard_matches(const PanelSnapshot &current, const PanelSnapshot &parsed
         current.entity_count != parsed.entity_count ||
         current.brightness_pct != parsed.brightness_pct ||
         current.idle_timeout_s != parsed.idle_timeout_s ||
+        std::strcmp(current.timezone, parsed.timezone) != 0 ||
+        std::memcmp(&current.ambient, &parsed.ambient, sizeof(PanelAmbientContext)) != 0 ||
         current.ota_update_available != parsed.ota_update_available ||
         std::strcmp(current.ota_latest_version, parsed.ota_latest_version) != 0) {
         return false;
@@ -266,6 +288,8 @@ void apply_dashboard(const PanelSnapshot &parsed, bool force_ready) {
         shared_snapshot.groups[i] = parsed.groups[i];
     }
     shared_snapshot.energy = parsed.energy;
+    shared_snapshot.ambient = parsed.ambient;
+    if (parsed.timezone[0]) copy_str(shared_snapshot.timezone, parsed.timezone);
     copy_str(shared_snapshot.ota_latest_version, parsed.ota_latest_version);
     shared_snapshot.ota_update_available = parsed.ota_update_available;
     bool need_rotation_reboot = false;
@@ -376,6 +400,166 @@ bool fetch_dashboard(bool force_ready) {
         run_ota_directive(pending_copy);
     }
     return true;
+}
+
+/** Fetch all alarm panels (Ring & Tuya) and open security sensors from Home Assistant. */
+void handle_fetch_security() {
+    if (!active_creds.origin[0] || !active_creds.token[0]) return;
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    shared_snapshot.security.loading = true;
+    ++shared_snapshot.revision;
+    xSemaphoreGive(state_mutex);
+
+    const int status = panel_http_request(active_creds.origin, "/api/home_control_center/security",
+                                          nullptr, active_creds.token, http_buffer, response_capacity,
+                                          active_creds.verify_tls);
+    if (status == 401) {
+        handle_revoked_token();
+        return;
+    }
+    scratch_snapshot.security = {};
+    const bool ok = (status == 200) && panel_parse_security(http_buffer, scratch_snapshot.security);
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    shared_snapshot.security.loading = false;
+    if (ok) {
+        const char prev_fb[129]{};
+        (void)prev_fb;
+        shared_snapshot.security = scratch_snapshot.security;
+        ESP_LOGI(tag, "event=security_loaded panels=%zu open=%u users=%u",
+                 shared_snapshot.security.panel_count,
+                 static_cast<unsigned>(shared_snapshot.security.open_count),
+                 static_cast<unsigned>(shared_snapshot.security.user_count));
+    } else {
+        copy_str(shared_snapshot.security.feedback, "Kon alarmstatus niet ophalen.");
+        shared_snapshot.security.feedback_error = true;
+    }
+    ++shared_snapshot.revision;
+    xSemaphoreGive(state_mutex);
+}
+
+/** Execute a Ring/Tuya alarm command with mandatory 6-10 digit user PIN. */
+void handle_alarm_command(const char *entity_id, const char *action, const char *pin_code) {
+    if (!active_creds.origin[0] || !active_creds.token[0]) return;
+    cJSON *body = cJSON_CreateObject();
+    if (!body) return;
+    cJSON_AddStringToObject(body, "entity_id", entity_id);
+    cJSON_AddStringToObject(body, "action", action);
+    cJSON_AddStringToObject(body, "code", pin_code);
+    char *json = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    if (!json) return;
+
+    const int status = panel_http_request(active_creds.origin, "/api/home_control_center/action",
+                                          json, active_creds.token, http_buffer, response_capacity,
+                                          active_creds.verify_tls);
+    mbedtls_platform_zeroize(json, std::strlen(json));
+    cJSON_free(json);
+
+    if (status == 401) {
+        handle_revoked_token();
+        return;
+    }
+    if (status == 200) {
+        scratch_snapshot.security = {};
+        if (panel_parse_security(http_buffer, scratch_snapshot.security)) {
+            xSemaphoreTake(state_mutex, portMAX_DELAY);
+            shared_snapshot.security = scratch_snapshot.security;
+            shared_snapshot.security.feedback_error = false;
+            if (!shared_snapshot.security.feedback[0]) {
+                copy_str(shared_snapshot.security.feedback, "Alarmopdracht uitgevoerd.");
+            }
+            ++shared_snapshot.revision;
+            xSemaphoreGive(state_mutex);
+            return;
+        }
+    }
+    char msg[129] = "Onjuiste code of opdracht geweigerd.";
+    cJSON *err_root = cJSON_Parse(http_buffer);
+    if (err_root) {
+        const char *m = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(err_root, "message"));
+        if (m && m[0]) copy_str(msg, m);
+        cJSON_Delete(err_root);
+    }
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    copy_str(shared_snapshot.security.feedback, msg);
+    shared_snapshot.security.feedback_error = true;
+    ++shared_snapshot.revision;
+    xSemaphoreGive(state_mutex);
+}
+
+/** Fetch the list of available cameras from Home Assistant. */
+void handle_fetch_cameras() {
+    if (!active_creds.origin[0] || !active_creds.token[0]) return;
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    shared_snapshot.cameras_loading = true;
+    ++shared_snapshot.revision;
+    xSemaphoreGive(state_mutex);
+
+    const int status = panel_http_request(active_creds.origin, "/api/home_control_center/cameras",
+                                          nullptr, active_creds.token, http_buffer, response_capacity,
+                                          active_creds.verify_tls);
+    if (status == 401) {
+        handle_revoked_token();
+        return;
+    }
+    scratch_snapshot.camera_count = 0;
+    const bool ok = (status == 200) && panel_parse_cameras(http_buffer, scratch_snapshot);
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    shared_snapshot.cameras_loading = false;
+    if (ok) {
+        shared_snapshot.cameras_loaded = true;
+        shared_snapshot.camera_count = scratch_snapshot.camera_count;
+        for (size_t i = 0; i < scratch_snapshot.camera_count && i < 8; ++i) {
+            shared_snapshot.cameras[i] = scratch_snapshot.cameras[i];
+        }
+    }
+    ++shared_snapshot.revision;
+    xSemaphoreGive(state_mutex);
+}
+
+void url_encode_query(const char *src, char *dst, size_t cap);
+
+/** Fetch a live 320x180 RGB565 camera snapshot into PSRAM cache. */
+void handle_fetch_camera_snap(const char *entity_id) {
+    if (!cam_cache || !active_creds.origin[0] || !active_creds.token[0] || !entity_id || !entity_id[0]) return;
+    char enc[160]{};
+    url_encode_query(entity_id, enc, sizeof(enc));
+    char route[240];
+    std::snprintf(route, sizeof(route),
+                  "/api/home_control_center/camera/snap?entity_id=%s&w=%u&h=%u&fmt=rgb565",
+                  enc, static_cast<unsigned>(cam_snap_w), static_cast<unsigned>(cam_snap_h));
+
+    // Fetch directly into a target PSRAM slot to avoid extra copy or internal RAM spike.
+    int target = 0;
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    uint32_t lru = UINT32_MAX;
+    for (size_t i = 0; i < cam_slots_max; ++i) {
+        if (std::strcmp(cam_cache[i].id, entity_id) == 0) {
+            target = static_cast<int>(i);
+            break;
+        }
+        if (cam_cache[i].last_used < lru) {
+            lru = cam_cache[i].last_used;
+            target = static_cast<int>(i);
+        }
+    }
+    xSemaphoreGive(state_mutex);
+
+    size_t got = 0;
+    const int status = panel_http_get_binary(active_creds.origin, route, active_creds.token,
+                                             cam_cache[target].pixels, cam_snap_bytes, got,
+                                             active_creds.verify_tls);
+    if (status == 200 && got == cam_snap_bytes) {
+        xSemaphoreTake(state_mutex, portMAX_DELAY);
+        copy_str(cam_cache[target].id, entity_id);
+        cam_cache[target].ready = true;
+        cam_cache[target].last_used = ++cam_use_clock;
+        ++shared_snapshot.camera_snap_rev;
+        ++shared_snapshot.revision;
+        xSemaphoreGive(state_mutex);
+    } else {
+        ESP_LOGW(tag, "event=cam_snap_failed entity=%s http=%d bytes=%zu", entity_id, status, got);
+    }
 }
 
 /** Sync display hardware settings (rotation, brightness, idle_timeout_s) back to Home Assistant. */
@@ -1105,6 +1289,44 @@ void worker_task(void *) {
             case CommandType::FetchRoomDetail:
                 handle_fetch_room_detail(cmd.arg1);
                 break;
+            case CommandType::FetchSecurity:
+                handle_fetch_security();
+                break;
+            case CommandType::AlarmCommand:
+                handle_alarm_command(cmd.arg1, cmd.arg2, cmd.arg3);
+                break;
+            case CommandType::FetchCameras:
+                handle_fetch_cameras();
+                break;
+            case CommandType::FetchCameraSnap:
+                handle_fetch_camera_snap(cmd.arg1);
+                break;
+            case CommandType::SetTimezone: {
+                if (active_creds.origin[0] && active_creds.token[0] && panel_wifi_is_connected()) {
+                    cJSON *body = cJSON_CreateObject();
+                    if (body) {
+                        cJSON_AddStringToObject(body, "entity_id", "display");
+                        cJSON_AddStringToObject(body, "action", "update_display_settings");
+                        cJSON_AddStringToObject(body, "timezone", cmd.arg1);
+                        char *json = cJSON_PrintUnformatted(body);
+                        cJSON_Delete(body);
+                        if (json) {
+                            const int status = panel_http_request(active_creds.origin, "/api/home_control_center/action",
+                                                                  json, active_creds.token, http_buffer, response_capacity,
+                                                                  active_creds.verify_tls);
+                            cJSON_free(json);
+                            if (status == 200) {
+                                scratch_snapshot = {};
+                                if (panel_parse_dashboard(http_buffer, scratch_snapshot)) {
+                                    apply_dashboard(scratch_snapshot, false);
+                                }
+                            }
+                        }
+                    }
+                }
+                next_poll_us = esp_timer_get_time() + poll_interval_us;
+                break;
+            }
             case CommandType::SetRotation:
                 sync_display_setting_to_ha("rotation", cmd.value);
                 if (panel_storage_save_rotation(cmd.value)) {
@@ -1214,7 +1436,9 @@ bool panel_service_start() {
         heap_caps_calloc(1, response_capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     art_cache = static_cast<ArtSlot *>(
         heap_caps_calloc(art_slots_max, sizeof(ArtSlot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!shared_snapshot_ptr || !scratch_snapshot_ptr || !http_buffer || !art_cache) {
+    cam_cache = static_cast<CamSlot *>(
+        heap_caps_calloc(cam_slots_max, sizeof(CamSlot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!shared_snapshot_ptr || !scratch_snapshot_ptr || !http_buffer || !art_cache || !cam_cache) {
         ESP_LOGE(tag, "event=psram_alloc_failed");
         return false;
     }
@@ -1296,6 +1520,63 @@ bool panel_choose_profile(const char *id) {
 bool panel_wizard_back() {
     Command cmd{};
     cmd.type = CommandType::WizardBack;
+    return enqueue(cmd);
+}
+
+bool panel_fetch_security() {
+    Command cmd{};
+    cmd.type = CommandType::FetchSecurity;
+    return enqueue(cmd);
+}
+
+bool panel_alarm_command(const char *entity_id, const char *action, const char *pin_code) {
+    if (!entity_id || !entity_id[0] || !action || !action[0] || !pin_code) return false;
+    Command cmd{};
+    cmd.type = CommandType::AlarmCommand;
+    copy_str(cmd.arg1, entity_id);
+    copy_str(cmd.arg2, action);
+    copy_str(cmd.arg3, pin_code);
+    return enqueue(cmd);
+}
+
+bool panel_fetch_cameras() {
+    Command cmd{};
+    cmd.type = CommandType::FetchCameras;
+    return enqueue(cmd);
+}
+
+bool panel_fetch_camera_snap(const char *entity_id) {
+    if (!entity_id || !entity_id[0]) return false;
+    Command cmd{};
+    cmd.type = CommandType::FetchCameraSnap;
+    copy_str(cmd.arg1, entity_id);
+    return enqueue(cmd);
+}
+
+bool panel_get_camera_snap(const char *entity_id, const uint8_t *&pixels_out, uint16_t &w_out, uint16_t &h_out) {
+    pixels_out = nullptr;
+    w_out = 0;
+    h_out = 0;
+    if (!cam_cache || !state_mutex || !entity_id || !entity_id[0]) return false;
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    for (size_t i = 0; i < cam_slots_max; ++i) {
+        if (cam_cache[i].ready && std::strcmp(cam_cache[i].id, entity_id) == 0) {
+            pixels_out = cam_cache[i].pixels;
+            w_out = cam_snap_w;
+            h_out = cam_snap_h;
+            xSemaphoreGive(state_mutex);
+            return true;
+        }
+    }
+    xSemaphoreGive(state_mutex);
+    return false;
+}
+
+bool panel_set_timezone(const char *tz_name) {
+    if (!tz_name || !tz_name[0]) return false;
+    Command cmd{};
+    cmd.type = CommandType::SetTimezone;
+    copy_str(cmd.arg1, tz_name);
     return enqueue(cmd);
 }
 

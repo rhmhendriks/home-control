@@ -20,3 +20,7 @@ bool panel_parse_media_catalog(const char *body, PanelSnapshot &out);
 bool panel_parse_floors_rooms(const char *body, PanelSnapshot &out);
 /** Decode Home-style controls for a selected HA Area into a PanelRoomView. */
 bool panel_parse_room_detail(const char *body, PanelRoomView &out);
+/** Decode security alarm panels (Ring/Tuya) and open sensors into a PanelSecurityState. */
+bool panel_parse_security(const char *body, PanelSecurityState &out);
+/** Decode the camera list payload into PanelSnapshot. */
+bool panel_parse_cameras(const char *body, PanelSnapshot &out);

@@ -148,6 +148,9 @@ bool entity(const cJSON *node, PanelEntity &out) {
     text(out.state, value(node, "state"));
     text(out.unit, value(node, "unit"));
     text(out.scope, value(node, "scope"));
+    text(out.art, value(node, "art"));
+    text(out.title, value(node, "title"));
+    text(out.artist, value(node, "artist"));
 
     if (flag(node, "can_dim")) out.light_caps |= LIGHT_CAP_DIM;
     if (flag(node, "can_ct")) out.light_caps |= LIGHT_CAP_CT;
@@ -322,6 +325,8 @@ bool panel_parse_dashboard(const char *body, PanelSnapshot &out) {
             if (s > 600) s = 600;
             out.idle_timeout_s = static_cast<uint16_t>(s);
         }
+        const char *tz = value(disp, "timezone");
+        if (tz && tz[0]) text(out.timezone, tz);
     }
 
     const cJSON *media = cJSON_GetObjectItemCaseSensitive(root.get(), "media_player");
@@ -377,6 +382,10 @@ bool panel_parse_dashboard(const char *body, PanelSnapshot &out) {
         {"scenes", PanelGroup::Scene, false},
         {"lights", PanelGroup::Light, true},
         {"switches", PanelGroup::Switch, true},
+        {"energy_sensors", PanelGroup::Energy, false},
+        {"room_media", PanelGroup::Media, false},
+        {"outlets", PanelGroup::Outlet, false},
+        {"sensors", PanelGroup::Sensor, false},
         {"devices", PanelGroup::Device, true},
     };
     for (const auto &group : groups) {
@@ -495,6 +504,46 @@ bool panel_parse_dashboard(const char *body, PanelSnapshot &out) {
             read_num("cost_eur", out.energy.flow.has_cost_eur, out.energy.flow.cost_eur);
             read_num("gas_m3", out.energy.flow.has_gas_m3, out.energy.flow.gas_m3);
             read_num("water_m3", out.energy.flow.has_water_m3, out.energy.flow.water_m3);
+        }
+    }
+
+    // Optional Ambient context (local clock/date, timezone, weather, agenda).
+    out.ambient = {};
+    const cJSON *amb = cJSON_GetObjectItemCaseSensitive(root.get(), "ambient");
+    if (cJSON_IsObject(amb)) {
+        text(out.ambient.time, value(amb, "time"));
+        text(out.ambient.date, value(amb, "date"));
+        text(out.ambient.timezone, value(amb, "timezone"));
+        const cJSON *w = cJSON_GetObjectItemCaseSensitive(amb, "weather");
+        if (cJSON_IsObject(w)) {
+            out.ambient.has_weather = true;
+            text(out.ambient.weather_cond, value(w, "condition_nl"));
+            const cJSON *t = cJSON_GetObjectItemCaseSensitive(w, "temp");
+            if (cJSON_IsNumber(t)) {
+                const char *u = value(w, "unit");
+                std::snprintf(out.ambient.weather_temp, sizeof(out.ambient.weather_temp), "%.1f %s",
+                              t->valuedouble, (u && u[0]) ? u : "°C");
+            }
+            const cJSON *hi = cJSON_GetObjectItemCaseSensitive(w, "high");
+            const cJSON *lo = cJSON_GetObjectItemCaseSensitive(w, "low");
+            if (cJSON_IsNumber(hi) && cJSON_IsNumber(lo)) {
+                std::snprintf(out.ambient.weather_range, sizeof(out.ambient.weather_range), "%.0f° / %.0f°",
+                              hi->valuedouble, lo->valuedouble);
+            }
+        }
+        const cJSON *ag = cJSON_GetObjectItemCaseSensitive(amb, "agenda");
+        if (cJSON_IsArray(ag)) {
+            const cJSON *ev = nullptr;
+            cJSON_ArrayForEach(ev, ag) {
+                if (out.ambient.agenda_count == 5) break;
+                if (!cJSON_IsObject(ev)) continue;
+                PanelAgendaItem &item = out.ambient.agenda[out.ambient.agenda_count++];
+                item = {};
+                text(item.summary, value(ev, "summary"));
+                text(item.start, value(ev, "start"));
+                text(item.calendar, value(ev, "calendar"));
+                item.all_day = flag(ev, "all_day");
+            }
         }
     }
 
@@ -651,6 +700,10 @@ bool panel_parse_room_detail(const char *body, PanelRoomView &out) {
         {"scenes", PanelGroup::Scene},
         {"lights", PanelGroup::Light},
         {"switches", PanelGroup::Switch},
+        {"energy_sensors", PanelGroup::Energy},
+        {"room_media", PanelGroup::Media},
+        {"outlets", PanelGroup::Outlet},
+        {"sensors", PanelGroup::Sensor},
         {"devices", PanelGroup::Device},
     };
     for (const auto &g : groups) {
@@ -663,6 +716,91 @@ bool panel_parse_room_detail(const char *body, PanelRoomView &out) {
                 out.groups[out.entity_count++] = g.group;
             }
         }
+    }
+    return true;
+}
+
+bool panel_parse_security(const char *body, PanelSecurityState &out) {
+    const Json root = parse(body);
+    if (!root) return false;
+    out = {};
+    out.loaded = true;
+    out.loading = false;
+
+    const cJSON *oc = cJSON_GetObjectItemCaseSensitive(root.get(), "open_count");
+    out.open_count = (cJSON_IsNumber(oc) && oc->valueint > 0) ? static_cast<uint8_t>(oc->valueint) : 0;
+    const cJSON *uc = cJSON_GetObjectItemCaseSensitive(root.get(), "user_count");
+    out.user_count = (cJSON_IsNumber(uc) && uc->valueint > 0) ? static_cast<uint8_t>(uc->valueint) : 0;
+    const char *lu = value(root.get(), "last_user");
+    if (lu && lu[0]) {
+        std::snprintf(out.feedback, sizeof(out.feedback), "Uitgevoerd door %s", lu);
+    }
+
+    const cJSON *panels = cJSON_GetObjectItemCaseSensitive(root.get(), "panels");
+    if (cJSON_IsArray(panels)) {
+        const cJSON *node = nullptr;
+        cJSON_ArrayForEach(node, panels) {
+            if (out.panel_count == 6) break;
+            if (!cJSON_IsObject(node)) continue;
+            const char *id = value(node, "id");
+            if (!id || !*id) continue;
+            PanelAlarmInfo &p = out.panels[out.panel_count++];
+            p = {};
+            text(p.id, id);
+            text(p.name, value(node, "name"));
+            text(p.state, value(node, "state"));
+            const cJSON *modes = cJSON_GetObjectItemCaseSensitive(node, "modes");
+            if (cJSON_IsArray(modes)) {
+                const cJSON *m = nullptr;
+                cJSON_ArrayForEach(m, modes) {
+                    const char *ms = cJSON_GetStringValue(m);
+                    if (!ms) continue;
+                    if (std::strcmp(ms, "armed_home") == 0) p.mode_mask |= 1u;
+                    else if (std::strcmp(ms, "armed_away") == 0) p.mode_mask |= 2u;
+                    else if (std::strcmp(ms, "armed_night") == 0) p.mode_mask |= 4u;
+                    else if (std::strcmp(ms, "armed_vacation") == 0) p.mode_mask |= 8u;
+                }
+            }
+            if (!p.mode_mask) p.mode_mask = 7u;
+        }
+    }
+
+    const cJSON *sensors = cJSON_GetObjectItemCaseSensitive(root.get(), "sensors");
+    if (cJSON_IsArray(sensors)) {
+        const cJSON *node = nullptr;
+        cJSON_ArrayForEach(node, sensors) {
+            if (out.sensor_count == 16) break;
+            if (!cJSON_IsObject(node)) continue;
+            const char *id = value(node, "id");
+            if (!id || !*id) continue;
+            PanelSecuritySensor &s = out.sensors[out.sensor_count++];
+            s = {};
+            text(s.id, id);
+            text(s.name, value(node, "name"));
+            text(s.device_class, value(node, "device_class"));
+            s.open = flag(node, "open");
+        }
+    }
+    return true;
+}
+
+bool panel_parse_cameras(const char *body, PanelSnapshot &out) {
+    const Json root = parse(body);
+    if (!root) return false;
+    const cJSON *cams = cJSON_GetObjectItemCaseSensitive(root.get(), "cameras");
+    if (!cJSON_IsArray(cams)) return false;
+    out.camera_count = 0;
+    const cJSON *node = nullptr;
+    cJSON_ArrayForEach(node, cams) {
+        if (out.camera_count == 8) break;
+        if (!cJSON_IsObject(node)) continue;
+        const char *id = value(node, "id");
+        if (!id || !*id) continue;
+        PanelCameraInfo &c = out.cameras[out.camera_count++];
+        c = {};
+        text(c.id, id);
+        text(c.name, value(node, "name"));
+        text(c.state, value(node, "state"));
     }
     return true;
 }

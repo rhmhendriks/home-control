@@ -7,7 +7,7 @@
 enum class PanelStage { WifiSetup, WifiConnecting, HaLogin, HaConnecting, ProfileSelect, Claiming, Ready };
 
 /** Dashboard groups, in their presentation order. */
-enum class PanelGroup { Widget, Scene, Light, Switch, Device };
+enum class PanelGroup { Widget, Scene, Light, Switch, Energy, Media, Outlet, Sensor, Device };
 
 /** Capability bitmask for Home Assistant light entities. */
 constexpr uint8_t LIGHT_CAP_DIM = 1u << 0;
@@ -43,6 +43,9 @@ struct PanelEntity {
     uint8_t rgb[3];
     bool has_rgb;
     bool color_active;
+    char art[16];
+    char title[97];
+    char artist[97];
 };
 
 /** Extended media metadata for a Home Assistant media_player entity. */
@@ -172,6 +175,63 @@ struct PanelRoomView {
     PanelGroup groups[48];
 };
 
+/** Local clock/date, weather, and agenda items synced from Home Assistant. */
+struct PanelAgendaItem {
+    char summary[65];
+    char start[10];
+    bool all_day;
+    char calendar[33];
+};
+
+struct PanelAmbientContext {
+    char time[8];
+    char date[40];
+    char timezone[33];
+    bool has_weather;
+    char weather_cond[33];
+    char weather_temp[16];
+    char weather_range[24];
+    size_t agenda_count;
+    PanelAgendaItem agenda[5];
+};
+
+/** One alarm_control_panel entity (supports both Ring and Tuya alarms simultaneously). */
+struct PanelAlarmInfo {
+    char id[129];
+    char name[65];
+    char state[24];
+    uint8_t mode_mask; // bit0=home, bit1=away, bit2=night, bit3=vacation
+};
+
+/** One open/closed security binary_sensor. */
+struct PanelSecuritySensor {
+    char id[129];
+    char name[65];
+    char device_class[24];
+    bool open;
+};
+
+/** Full security status shown on the Alarm page. */
+struct PanelSecurityState {
+    bool loaded;
+    bool loading;
+    size_t panel_count;
+    PanelAlarmInfo panels[6];
+    size_t sensor_count;
+    PanelSecuritySensor sensors[16];
+    uint8_t open_count;
+    uint8_t user_count;
+    char feedback[129];
+    bool feedback_error;
+};
+
+/** One camera entity listed on the Camera's page. */
+struct PanelCameraInfo {
+    char id[129];
+    char name[65];
+    char state[24];
+};
+
 /** OTA update directive attached by Home Assistant when a verified update is queued. */
 struct PanelOtaDirective {
     bool pending;
@@ -199,6 +259,7 @@ struct PanelSnapshot {
     int remote_rotation_degrees;
     uint8_t brightness_pct;
     uint16_t idle_timeout_s;
+    char timezone[33];
     char display_name[97];
     char area[97];
     bool stale;
@@ -229,6 +290,13 @@ struct PanelSnapshot {
     PanelEntity entities[72];
     PanelGroup groups[72];
     PanelEnergy energy;
+    PanelAmbientContext ambient;
+    PanelSecurityState security;
+    bool cameras_loaded;
+    bool cameras_loading;
+    size_t camera_count;
+    PanelCameraInfo cameras[8];
+    uint32_t camera_snap_rev;
     bool floors_loaded;
     bool floors_loading;
     size_t floor_count;
@@ -257,6 +325,18 @@ bool panel_submit_login(const char *url, const char *code, bool verify_tls = fal
 bool panel_choose_profile(const char *id);
 /** Navigate back one step in the first-boot wizard. */
 bool panel_wizard_back();
+/** Fetch all alarm panels (Ring/Tuya) and open security sensors from Home Assistant. */
+bool panel_fetch_security();
+/** Send an alarm command (disarm/arm_home/arm_away/arm_night/arm_vacation) with mandatory 6-10 digit PIN. */
+bool panel_alarm_command(const char *entity_id, const char *action, const char *pin_code);
+/** Fetch the list of available cameras from Home Assistant. */
+bool panel_fetch_cameras();
+/** Fetch a live 320x180 RGB565 snapshot for a camera into PSRAM cache. */
+bool panel_fetch_camera_snap(const char *entity_id);
+/** Read a cached 320x180 RGB565 camera snapshot pointer from PSRAM (returns true when ready). */
+bool panel_get_camera_snap(const char *entity_id, const uint8_t *&pixels_out, uint16_t &w_out, uint16_t &h_out);
+/** Update display timezone (e.g. "Europe/Amsterdam") and sync to Home Assistant. */
+bool panel_set_timezone(const char *tz_name);
 /** Fetch Home Assistant floors and room summaries for the Kamers page. */
 bool panel_fetch_rooms();
 /** Fetch full Home-style controls for a chosen Home Assistant Area on the Kamers page. */
