@@ -3535,21 +3535,21 @@ void ambient(lv_obj_t *body, bool portrait) {
                          rv, rings[i].unit, rings[i].name, false, false);
         }
     } else if (is_top || (portrait && !is_even)) {
-        // Hero centered at top + rings cleanly arranged below (+ optional bars at bottom in portrait hw_left).
-        const bool show_bars = (portrait && !is_top && en.bar_count > 0);
-        const int h_diam = portrait ? 260 : 206;
+        // Hero centered at top + rings cleanly arranged below (+ optional bars at bottom in portrait).
+        const bool show_bars = (en.bar_count > 0);
+        const int h_diam = portrait ? 256 : 206;
         const int hx = stage_w / 2;
-        const int hy = portrait ? 170 : 120;
+        const int hy = portrait ? (show_bars ? 156 : 170) : 120;
         draw_hero_block(hx, hy, h_diam, portrait ? 196 : 164, portrait ? -72 : -54);
 
         if (ring_count > 0) {
             const int cols = portrait ? (ring_count <= 2 ? static_cast<int>(ring_count) : (ring_count <= 4 ? 2 : 3))
                                       : static_cast<int>(ring_count);
             const int rows = (static_cast<int>(ring_count) + cols - 1) / cols;
-            const int r_diam = portrait ? (cols >= 3 ? 150 : 176) : (ring_count >= 5 ? 138 : 154);
+            const int r_diam = portrait ? (cols >= 3 ? 148 : 168) : (ring_count >= 5 ? 138 : 154);
             const int arc_w = r_diam >= 160 ? 13 : 11;
-            const int start_y = portrait ? (show_bars ? 468 : 492) : (stage_h - 104);
-            const int row_step = portrait ? (show_bars ? 190 : 216) : 0;
+            const int start_y = portrait ? (show_bars ? 448 : 492) : (stage_h - (show_bars ? 158 : 104));
+            const int row_step = portrait ? (show_bars ? 184 : 216) : 0;
             for (size_t i = 0; i < ring_count; ++i) {
                 const int row_idx = static_cast<int>(i) / cols;
                 const int col_idx = static_cast<int>(i) % cols;
@@ -3566,7 +3566,7 @@ void ambient(lv_obj_t *body, bool portrait) {
         if (show_bars) {
             lv_obj_t *brow = row(stage, stage_w - 48, LV_SIZE_CONTENT, 14);
             lv_obj_set_flex_align(brow, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-            lv_obj_set_pos(brow, 24, stage_h - 96);
+            lv_obj_set_pos(brow, 24, stage_h - 90);
             lv_obj_set_event_bubble(brow, true);
             const int bw = ((stage_w - 48) - static_cast<int>(en.bar_count - 1) * 14) / static_cast<int>(en.bar_count);
             for (size_t b = 0; b < en.bar_count && b < 3; ++b) {
@@ -3669,6 +3669,19 @@ void ambient(lv_obj_t *body, bool portrait) {
             lv_obj_update_layout(bcol);
             const int bh = lv_obj_get_height(bcol);
             lv_obj_set_pos(bcol, bx, (stage_h - bh) / 2);
+        }
+    }
+
+    // Ensure configured metric bars (e.g. Gas Kosten / Electra Kosten) are ALWAYS visible
+    // below the stage when the selected layout (hero_center / grid_even) doesn't place them inside.
+    if ((is_center || is_even) && en.bar_count > 0) {
+        lv_obj_t *extra_bars = row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
+        lv_obj_set_flex_align(extra_bars, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_event_bubble(extra_bars, true);
+        const int eb_total = portrait ? 764 : 1126;
+        const int ebw = (eb_total - static_cast<int>(en.bar_count - 1) * 12) / static_cast<int>(en.bar_count);
+        for (size_t b = 0; b < en.bar_count && b < 3; ++b) {
+            hw_metric_bar(extra_bars, en.bars[b], ebw);
         }
     }
 
@@ -4148,7 +4161,12 @@ void alarm_page(lv_obj_t *body, bool portrait) {
     }
 }
 
-/** Render the Camera's page with live 320x180 RGB565 snapshots cached in PSRAM. */
+/** On-demand camera state: never auto-loads all cameras; loads only the selected camera on click. */
+char active_cam_id[129] = {};
+uint8_t active_cam_mode = 0; // 0 = idle, 1 = laatste opname, 2 = live bekijken
+uint32_t last_cam_live_tick = 0;
+
+/** Render the Camera's page with per-camera on-demand buttons (Laatste opname / Live bekijken). */
 void cameras_page(lv_obj_t *body, bool portrait) {
     lv_obj_t *content = column(body, LV_PCT(100), LV_PCT(100), 14);
     lv_obj_set_style_pad_all(content, 24, 0);
@@ -4162,9 +4180,6 @@ void cameras_page(lv_obj_t *body, bool portrait) {
     text(hl, "Camera's.", &ui_font_28, col_text);
     lv_obj_t *rb = button(hdr, LV_SYMBOL_REFRESH, [](lv_event_t *) {
         panel_fetch_cameras();
-        for (size_t i = 0; i < snapshot.camera_count && i < 4; ++i) {
-            panel_fetch_camera_snap(snapshot.cameras[i].id);
-        }
         last_touch = lv_tick_get();
     }, nullptr, false);
     lv_obj_set_size(rb, 44, 40);
@@ -4191,48 +4206,81 @@ void cameras_page(lv_obj_t *body, bool portrait) {
 
     for (size_t i = 0; i < snapshot.camera_count && i < 4; ++i) {
         const PanelCameraInfo &c = snapshot.cameras[i];
-        lv_obj_t *card = column(cgrid, portrait ? LV_PCT(100) : 350, LV_SIZE_CONTENT, 8);
-        style_card(card);
-        lv_obj_set_style_pad_all(card, 12, 0);
-        lv_obj_add_event_cb(card, [](lv_event_t *ev) {
-            const auto idx = reinterpret_cast<uintptr_t>(lv_event_get_user_data(ev));
-            if (idx < snapshot.camera_count) panel_fetch_camera_snap(snapshot.cameras[idx].id);
-            last_touch = lv_tick_get();
-        }, LV_EVENT_CLICKED, reinterpret_cast<void *>(i));
+        const bool is_sel = (active_cam_id[0] && std::strcmp(active_cam_id, c.id) == 0 && active_cam_mode > 0);
+        const bool is_live = (is_sel && active_cam_mode == 2);
 
-        const uint8_t *px = nullptr;
-        uint16_t w = 0, h = 0;
-        if (panel_get_camera_snap(c.id, px, w, h) && px && w > 0 && h > 0) {
-            cam_dsc_pool[i] = {};
-            cam_dsc_pool[i].header.magic = LV_IMAGE_HEADER_MAGIC;
-            cam_dsc_pool[i].header.cf = LV_COLOR_FORMAT_RGB565;
-            cam_dsc_pool[i].header.w = w;
-            cam_dsc_pool[i].header.h = h;
-            cam_dsc_pool[i].header.stride = w * 2;
-            cam_dsc_pool[i].data_size = static_cast<uint32_t>(w) * h * 2;
-            cam_dsc_pool[i].data = px;
-            std::snprintf(cam_dsc_ids[i], sizeof(cam_dsc_ids[i]), "%s", c.id);
+        lv_obj_t *card = column(cgrid, portrait ? LV_PCT(100) : 350, LV_SIZE_CONTENT, 10);
+        style_card(card, is_sel);
+        lv_obj_set_style_pad_all(card, 14, 0);
 
-            lv_obj_t *img = lv_image_create(card);
-            lv_image_set_src(img, &cam_dsc_pool[i]);
-            lv_obj_set_size(img, 320, 180);
-            lv_obj_set_style_radius(img, 10, 0);
-            lv_obj_set_style_clip_corner(img, true, 0);
-            lv_obj_set_event_bubble(img, true);
-        } else {
-            lv_obj_t *ph = lv_obj_create(card);
-            clear_box(ph);
-            lv_obj_set_size(ph, 320, 180);
-            lv_obj_set_style_bg_color(ph, lv_color_hex(0x14171D), 0);
-            lv_obj_set_style_bg_opa(ph, LV_OPA_COVER, 0);
-            lv_obj_set_style_radius(ph, 10, 0);
-            lv_obj_set_event_bubble(ph, true);
-            lv_obj_t *pl = text(ph, "Tik om snapshot te laden", &ui_font_14, col_muted);
-            lv_obj_center(pl);
-            panel_fetch_camera_snap(c.id);
+        lv_obj_t *top = row(card, LV_PCT(100), LV_SIZE_CONTENT, 8);
+        lv_obj_set_flex_align(top, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        text(top, c.name, &ui_font_16, col_text);
+        if (is_live) text(top, "LIVE", &ui_font_14, col_accent);
+        else if (is_sel) text(top, "Opname", &ui_font_14, col_muted);
+
+        if (is_sel) {
+            const uint8_t *px = nullptr;
+            uint16_t w = 0, h = 0;
+            if (panel_get_camera_snap(c.id, px, w, h) && px && w > 0 && h > 0) {
+                cam_dsc_pool[i] = {};
+                cam_dsc_pool[i].header.magic = LV_IMAGE_HEADER_MAGIC;
+                cam_dsc_pool[i].header.cf = LV_COLOR_FORMAT_RGB565;
+                cam_dsc_pool[i].header.w = w;
+                cam_dsc_pool[i].header.h = h;
+                cam_dsc_pool[i].header.stride = w * 2;
+                cam_dsc_pool[i].data_size = static_cast<uint32_t>(w) * h * 2;
+                cam_dsc_pool[i].data = px;
+                std::snprintf(cam_dsc_ids[i], sizeof(cam_dsc_ids[i]), "%s", c.id);
+
+                lv_obj_t *img = lv_image_create(card);
+                lv_image_set_src(img, &cam_dsc_pool[i]);
+                lv_obj_set_size(img, 320, 180);
+                lv_obj_set_style_radius(img, 10, 0);
+                lv_obj_set_style_clip_corner(img, true, 0);
+            } else {
+                lv_obj_t *ph = lv_obj_create(card);
+                clear_box(ph);
+                lv_obj_set_size(ph, 320, 180);
+                lv_obj_set_style_bg_color(ph, lv_color_hex(0x14171D), 0);
+                lv_obj_set_style_bg_opa(ph, LV_OPA_COVER, 0);
+                lv_obj_set_style_radius(ph, 10, 0);
+                lv_obj_t *pl = text(ph, "Beeld laden...", &ui_font_14, col_accent);
+                lv_obj_center(pl);
+            }
         }
 
-        text(card, c.name, &ui_font_16, col_text);
+        lv_obj_t *btns = row(card, LV_PCT(100), LV_SIZE_CONTENT, 8);
+        lv_obj_t *b_last = button(btns, "Laatste opname", [](lv_event_t *ev) {
+            const auto idx = reinterpret_cast<uintptr_t>(lv_event_get_user_data(ev));
+            if (idx < snapshot.camera_count) {
+                std::snprintf(active_cam_id, sizeof(active_cam_id), "%s", snapshot.cameras[idx].id);
+                active_cam_mode = 1;
+                panel_fetch_camera_snap(active_cam_id);
+                render_now();
+            }
+            last_touch = lv_tick_get();
+        }, reinterpret_cast<void *>(i), is_sel && !is_live);
+        lv_obj_set_flex_grow(b_last, 1);
+
+        lv_obj_t *b_live = button(btns, is_live ? "Stop live" : "Live bekijken", [](lv_event_t *ev) {
+            const auto idx = reinterpret_cast<uintptr_t>(lv_event_get_user_data(ev));
+            if (idx < snapshot.camera_count) {
+                const char *cid = snapshot.cameras[idx].id;
+                if (active_cam_mode == 2 && std::strcmp(active_cam_id, cid) == 0) {
+                    active_cam_mode = 0;
+                    active_cam_id[0] = '\0';
+                } else {
+                    std::snprintf(active_cam_id, sizeof(active_cam_id), "%s", cid);
+                    active_cam_mode = 2;
+                    last_cam_live_tick = lv_tick_get();
+                    panel_fetch_camera_snap(active_cam_id);
+                }
+                render_now();
+            }
+            last_touch = lv_tick_get();
+        }, reinterpret_cast<void *>(i), is_live);
+        lv_obj_set_flex_grow(b_live, 1);
     }
 }
 
@@ -4426,6 +4474,15 @@ void ui_timer(lv_timer_t *) {
     }
 
     if (snapshot.stage != PanelStage::Ready) return;
+    if (current == Page::Cameras && active_cam_mode == 2 && active_cam_id[0]) {
+        const uint32_t now_tick = lv_tick_get();
+        if (now_tick - last_cam_live_tick >= 3000u) {
+            last_cam_live_tick = now_tick;
+            panel_fetch_camera_snap(active_cam_id);
+        }
+    } else if (current != Page::Cameras && active_cam_mode == 2) {
+        active_cam_mode = 0;
+    }
     const uint32_t eff_idle_ms =
         (snapshot.idle_timeout_s >= 15 && snapshot.idle_timeout_s <= 600)
             ? static_cast<uint32_t>(snapshot.idle_timeout_s) * 1000u
