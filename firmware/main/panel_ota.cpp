@@ -6,6 +6,8 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "psa/crypto.h"
 #include <cstdio>
 #include <cstring>
@@ -221,6 +223,8 @@ bool panel_ota_perform(const char *origin,
                 break;
             }
             total_written += static_cast<size_t>(got);
+            // Yield briefly so display DMA, Wi-Fi, and idle tasks stay responsive during flash writes.
+            vTaskDelay(pdMS_TO_TICKS(2));
 
             if (total_expected > 0) {
                 uint8_t pct = static_cast<uint8_t>((total_written * 95ULL) / total_expected);
@@ -229,7 +233,7 @@ bool panel_ota_perform(const char *origin,
                     last_pct = pct;
                     if (progress_cb) {
                         char pmsg[64];
-                        std::snprintf(pmsg, sizeof(pmsg), "Downloaden en flashen... %u%%",
+                        std::snprintf(pmsg, sizeof(pmsg), "Flashen %u%% — blauwe flits is normaal, stroom aan laten",
                                       static_cast<unsigned>(pct));
                         progress_cb("downloading", pct, pmsg);
                     }

@@ -7,6 +7,7 @@ idf_component_register(
         "panel_service.cpp"
         "panel_network.cpp"
         "panel_ota.cpp"
+        "panel_logs.cpp"
         "panel_protocol.cpp"
         "panel_storage.cpp"
         "display.c"

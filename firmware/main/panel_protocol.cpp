@@ -572,6 +572,7 @@ bool panel_parse_dashboard(const char *body, PanelSnapshot &out) {
         }
     }
     out.capture_screenshot = flag(root.get(), "capture_screenshot");
+    out.upload_logs = flag(root.get(), "upload_logs");
     return true;
 }
 

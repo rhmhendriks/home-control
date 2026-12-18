@@ -2387,28 +2387,39 @@ void hw_arc_gauge(lv_obj_t *stage, int cx, int cy, int diameter, int arc_width,
     lv_obj_set_style_arc_opa(arc, progress_pct > 0 ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_INDICATOR);
 
     if (top_label && top_label[0] && !is_hero) {
-        lv_obj_t *tl = text(box, top_label, &ui_font_14, col_muted);
-        lv_obj_set_width(tl, diameter - arc_width * 2 - 12);
-        lv_obj_set_style_text_align(tl, LV_TEXT_ALIGN_CENTER, 0);
-        lv_label_set_long_mode(tl, LV_LABEL_LONG_DOT);
-        lv_obj_align(tl, LV_ALIGN_CENTER, 0, is_mini ? -22 : -(diameter / 4 - 2));
-        lv_obj_set_event_bubble(tl, true);
+        if (is_mini) {
+            // Place mini-ring label cleanly above the ring so "0 W" sits centered inside.
+            lv_obj_t *tl = text(stage, top_label, &ui_font_14, col_muted);
+            lv_obj_set_width(tl, diameter + 40);
+            lv_obj_set_style_text_align(tl, LV_TEXT_ALIGN_CENTER, 0);
+            lv_label_set_long_mode(tl, LV_LABEL_LONG_DOT);
+            lv_obj_set_pos(tl, cx - (diameter + 40) / 2, cy - diameter / 2 - 22);
+            lv_obj_set_event_bubble(tl, true);
+        } else {
+            // Place secondary ring label cleanly below the arc so long names never clip into the ring.
+            lv_obj_t *tl = text(stage, top_label, &ui_font_14, col_muted);
+            lv_obj_set_width(tl, diameter + 48);
+            lv_obj_set_style_text_align(tl, LV_TEXT_ALIGN_CENTER, 0);
+            lv_label_set_long_mode(tl, LV_LABEL_LONG_DOT);
+            lv_obj_set_pos(tl, cx - (diameter + 48) / 2, cy + diameter / 2 + 8);
+            lv_obj_set_event_bubble(tl, true);
+        }
     }
 
     const lv_font_t *val_font = is_hero ? &ui_font_28 : (is_mini ? &ui_font_16 : (diameter >= 152 ? &ui_font_24 : &ui_font_20));
     lv_obj_t *vl = text(box, value_str && value_str[0] ? value_str : "--", val_font, col_text);
-    lv_obj_set_width(vl, diameter - arc_width * 2 - 8);
+    lv_obj_set_width(vl, diameter - arc_width * 2 - 10);
     lv_obj_set_style_text_align(vl, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(vl, LV_LABEL_LONG_DOT);
-    lv_obj_align(vl, LV_ALIGN_CENTER, 0, is_hero ? -8 : (is_mini ? -1 : -2));
+    lv_obj_align(vl, LV_ALIGN_CENTER, 0, is_hero ? -12 : (is_mini ? -9 : -10));
     lv_obj_set_event_bubble(vl, true);
 
     if (unit_str && unit_str[0]) {
-        const lv_font_t *unit_font = is_hero ? &ui_font_20 : &ui_font_14;
+        const lv_font_t *unit_font = is_hero ? &ui_font_20 : (is_mini ? &ui_font_14 : &ui_font_16);
         lv_obj_t *ul = text(box, unit_str, unit_font, accent);
         lv_obj_set_width(ul, diameter - arc_width * 2 - 12);
         lv_obj_set_style_text_align(ul, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_align(ul, LV_ALIGN_CENTER, 0, is_hero ? 26 : (is_mini ? 18 : (diameter / 5)));
+        lv_obj_align(ul, LV_ALIGN_CENTER, 0, is_hero ? 22 : (is_mini ? 12 : 18));
         lv_obj_set_event_bubble(ul, true);
     }
 }
@@ -2442,20 +2453,33 @@ void hw_solar_dotted_line(lv_obj_t *stage, int hx, int hy, int hr, int sx, int s
 
 /** Render a HomeWizard-style right-side / bottom horizontal metric bar row. */
 void hw_metric_bar(lv_obj_t *parent, const PanelEnergyGauge &g, int width) {
-    lv_obj_t *item = column(parent, width, LV_SIZE_CONTENT, 4);
+    lv_obj_t *item = column(parent, width, LV_SIZE_CONTENT, 6);
+    lv_obj_set_style_bg_color(item, lv_color_hex(0x14171D), 0);
+    lv_obj_set_style_bg_opa(item, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(item, 1, 0);
+    lv_obj_set_style_border_color(item, lv_color_hex(0x232833), 0);
+    lv_obj_set_style_radius(item, 14, 0);
+    lv_obj_set_style_pad_hor(item, 14, 0);
+    lv_obj_set_style_pad_ver(item, 10, 0);
     lv_obj_set_event_bubble(item, true);
 
-    lv_obj_t *top = row(item, width, LV_SIZE_CONTENT, 6);
+    const int inner_w = width - 28;
+    lv_obj_t *top = row(item, inner_w, LV_SIZE_CONTENT, 8);
     lv_obj_set_flex_align(top, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_event_bubble(top, true);
     lv_obj_t *lbl = text(top, g.name[0] ? g.name : g.id, &ui_font_14, col_muted);
+    lv_obj_set_width(lbl, 0);
     lv_obj_set_flex_grow(lbl, 1);
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_event_bubble(lbl, true);
 
     char vbuf[48];
     if (g.state[0]) {
-        std::snprintf(vbuf, sizeof(vbuf), "%s", g.state);
+        if (g.has_numeric && std::strcmp(g.unit, "W") == 0) {
+            std::snprintf(vbuf, sizeof(vbuf), "%.0f", static_cast<double>(g.numeric));
+        } else {
+            std::snprintf(vbuf, sizeof(vbuf), "%s", g.state);
+        }
         to_dutch_decimal(vbuf);
     } else {
         std::snprintf(vbuf, sizeof(vbuf), "--");
@@ -2463,11 +2487,11 @@ void hw_metric_bar(lv_obj_t *parent, const PanelEnergyGauge &g, int width) {
     lv_obj_t *val_row = row(top, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 4);
     lv_obj_set_flex_align(val_row, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_END);
     lv_obj_set_event_bubble(val_row, true);
-    text(val_row, vbuf, &ui_font_24, col_text);
+    text(val_row, vbuf, &ui_font_20, col_text);
     if (g.unit[0]) text(val_row, g.unit, &ui_font_14, g.color);
 
     lv_obj_t *bar = lv_bar_create(item);
-    lv_obj_set_size(bar, width, 8);
+    lv_obj_set_size(bar, inner_w, 8);
     lv_bar_set_range(bar, 0, 100);
     lv_bar_set_value(bar, g.progress > 100 ? 100 : g.progress, LV_ANIM_OFF);
     lv_obj_set_style_radius(bar, 4, LV_PART_MAIN);
@@ -2512,7 +2536,7 @@ void add_flow_dot_anim(lv_obj_t *canvas, const lv_point_precise_t *pts, uint32_t
 
 /** Advance all active energy flow dots smoothly along their lines/curves. */
 void flow_anim_timer(lv_timer_t *) {
-    if (current != Page::Energy || energy_tab != 0 || flow_dot_count == 0 || slider_dragging) return;
+    if (snapshot.ota_active || current != Page::Energy || energy_tab != 0 || flow_dot_count == 0 || slider_dragging) return;
     for (size_t i = 0; i < flow_dot_count; ++i) {
         FlowDotAnim &d = flow_dots[i];
         if (!d.obj || !d.pts || d.count < 2) continue;
@@ -3401,17 +3425,17 @@ void ambient(lv_obj_t *body, bool portrait) {
     }
 
     const int stage_w = portrait ? 764 : 1126;
-    const int stage_h = portrait ? (snapshot.has_active_media ? 810 : 900)
+    const int stage_h = portrait ? (snapshot.has_active_media ? 700 : 790)
                                  : (snapshot.has_active_media ? 470 : 560);
 
     lv_obj_t *stage = lv_obj_create(content);
     clear_box(stage);
     lv_obj_set_size(stage, stage_w, stage_h);
-    lv_obj_set_style_bg_color(stage, lv_color_hex(0x0E1013), 0);
+    lv_obj_set_style_bg_color(stage, lv_color_hex(0x0A0C0F), 0);
     lv_obj_set_style_bg_opa(stage, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(stage, 22, 0);
+    lv_obj_set_style_radius(stage, 24, 0);
     lv_obj_set_style_border_width(stage, 1, 0);
-    lv_obj_set_style_border_color(stage, lv_color_hex(0x20242C), 0);
+    lv_obj_set_style_border_color(stage, lv_color_hex(0x1E232D), 0);
     lv_obj_set_event_bubble(stage, true);
 
     auto format_gauge_val = [](const PanelEnergyGauge &g, char *out, size_t cap) {
@@ -3419,7 +3443,12 @@ void ambient(lv_obj_t *body, bool portrait) {
             std::snprintf(out, cap, "--");
             return;
         }
-        std::snprintf(out, cap, "%s", g.state);
+        // Round live wattage readings to whole integers for crisp HomeWizard-style readability.
+        if (g.has_numeric && std::strcmp(g.unit, "W") == 0) {
+            std::snprintf(out, cap, "%.0f", static_cast<double>(g.numeric));
+        } else {
+            std::snprintf(out, cap, "%s", g.state);
+        }
         to_dutch_decimal(out);
     };
 
@@ -3508,19 +3537,19 @@ void ambient(lv_obj_t *body, bool portrait) {
     } else if (is_top || (portrait && !is_even)) {
         // Hero centered at top + rings cleanly arranged below (+ optional bars at bottom in portrait hw_left).
         const bool show_bars = (portrait && !is_top && en.bar_count > 0);
-        const int h_diam = portrait ? 248 : 206;
+        const int h_diam = portrait ? 260 : 206;
         const int hx = stage_w / 2;
-        const int hy = portrait ? 154 : 120;
-        draw_hero_block(hx, hy, h_diam, portrait ? 186 : 164, portrait ? -68 : -54);
+        const int hy = portrait ? 170 : 120;
+        draw_hero_block(hx, hy, h_diam, portrait ? 196 : 164, portrait ? -72 : -54);
 
         if (ring_count > 0) {
             const int cols = portrait ? (ring_count <= 2 ? static_cast<int>(ring_count) : (ring_count <= 4 ? 2 : 3))
                                       : static_cast<int>(ring_count);
             const int rows = (static_cast<int>(ring_count) + cols - 1) / cols;
-            const int r_diam = portrait ? (cols >= 3 ? 154 : 172) : (ring_count >= 5 ? 138 : 154);
+            const int r_diam = portrait ? (cols >= 3 ? 150 : 176) : (ring_count >= 5 ? 138 : 154);
             const int arc_w = r_diam >= 160 ? 13 : 11;
-            const int start_y = portrait ? (show_bars ? 412 : 438) : (stage_h - 94);
-            const int row_step = portrait ? (show_bars ? 168 : 196) : 0;
+            const int start_y = portrait ? (show_bars ? 468 : 492) : (stage_h - 104);
+            const int row_step = portrait ? (show_bars ? 190 : 216) : 0;
             for (size_t i = 0; i < ring_count; ++i) {
                 const int row_idx = static_cast<int>(i) / cols;
                 const int col_idx = static_cast<int>(i) % cols;
@@ -3535,11 +3564,11 @@ void ambient(lv_obj_t *body, bool portrait) {
             }
         }
         if (show_bars) {
-            lv_obj_t *brow = row(stage, stage_w - 48, LV_SIZE_CONTENT, 16);
+            lv_obj_t *brow = row(stage, stage_w - 48, LV_SIZE_CONTENT, 14);
             lv_obj_set_flex_align(brow, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-            lv_obj_set_pos(brow, 24, stage_h - 92);
+            lv_obj_set_pos(brow, 24, stage_h - 96);
             lv_obj_set_event_bubble(brow, true);
-            const int bw = ((stage_w - 48) - static_cast<int>(en.bar_count - 1) * 16) / static_cast<int>(en.bar_count);
+            const int bw = ((stage_w - 48) - static_cast<int>(en.bar_count - 1) * 14) / static_cast<int>(en.bar_count);
             for (size_t b = 0; b < en.bar_count && b < 3; ++b) {
                 hw_metric_bar(brow, en.bars[b], bw);
             }
@@ -3643,22 +3672,42 @@ void ambient(lv_obj_t *body, bool portrait) {
         }
     }
 
-    // 2 favorite individual energy meters (editable on Energy -> Apparaten or HA Sidebar).
-    lv_obj_t *fav_row = row(content, LV_PCT(100), LV_SIZE_CONTENT, 16);
-    lv_obj_set_flex_align(fav_row, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_event_bubble(fav_row, true);
+    // 2 favorite individual energy meters rendered as bounded pill cards (zero overlap/clipping).
+    lv_obj_t *fav_wrap = portrait ? column(content, LV_PCT(100), LV_SIZE_CONTENT, 8)
+                                  : row(content, LV_PCT(100), LV_SIZE_CONTENT, 12);
+    lv_obj_set_event_bubble(fav_wrap, true);
     size_t fav_shown = 0;
     for (size_t i = 0; i < en.device_count && i < 20 && fav_shown < 2; ++i) {
         if (!en.device_favorite[i]) continue;
-        char fbuf[168], vbuf[48];
+        lv_obj_t *pill = row(fav_wrap, portrait ? LV_PCT(100) : 0, LV_SIZE_CONTENT, 10);
+        if (!portrait) lv_obj_set_flex_grow(pill, 1);
+        lv_obj_set_style_bg_color(pill, lv_color_hex(0x13161C), 0);
+        lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(pill, 1, 0);
+        lv_obj_set_style_border_color(pill, lv_color_hex(0x232833), 0);
+        lv_obj_set_style_radius(pill, 12, 0);
+        lv_obj_set_style_pad_hor(pill, 14, 0);
+        lv_obj_set_style_pad_ver(pill, 10, 0);
+        lv_obj_set_flex_align(pill, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_event_bubble(pill, true);
+
+        char nbuf[112];
+        std::snprintf(nbuf, sizeof(nbuf), LV_SYMBOL_CHARGE "  %s", en.devices[i].name);
+        lv_obj_t *nl = text(pill, nbuf, &ui_font_14, col_muted);
+        lv_obj_set_width(nl, 0);
+        lv_obj_set_flex_grow(nl, 1);
+        lv_label_set_long_mode(nl, LV_LABEL_LONG_DOT);
+        lv_obj_set_event_bubble(nl, true);
+
+        char vbuf[48];
         format_state(en.devices[i], vbuf, sizeof(vbuf));
         to_dutch_decimal(vbuf);
-        std::snprintf(fbuf, sizeof(fbuf), LV_SYMBOL_CHARGE " %.96s: %s", en.devices[i].name, vbuf);
-        text(fav_row, fbuf, &ui_font_16, col_text);
+        lv_obj_t *vl = text(pill, vbuf, &ui_font_14, col_text);
+        lv_obj_set_event_bubble(vl, true);
         ++fav_shown;
     }
     if (fav_shown == 0) {
-        text(fav_row, "Kies tot 2 favoriete apparaten via Energie of het HA zijmenu", &ui_font_14, col_muted);
+        text(fav_wrap, "Kies tot 2 favoriete apparaten via Energie of het HA zijmenu", &ui_font_14, col_muted);
     }
 
     // Active lockscreen media bar (matching prototype/app.js ambient mediaBar with tik-popups).

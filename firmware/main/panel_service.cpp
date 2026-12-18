@@ -1,5 +1,6 @@
 #include "panel_service.h"
 #include "display.h"
+#include "panel_logs.h"
 #include "panel_network.h"
 #include "panel_ota.h"
 #include "panel_protocol.h"
@@ -417,6 +418,21 @@ bool fetch_dashboard(bool force_ready) {
             heap_caps_free(jpeg_buf);
         } else {
             ESP_LOGW(tag, "event=screenshot_capture_failed");
+        }
+    }
+    if (scratch_snapshot.upload_logs) {
+        static char log_upload_buf[16384];
+        const size_t n = panel_logs_copy(log_upload_buf, sizeof(log_upload_buf));
+        if (n > 0) {
+            char log_route[128];
+            std::snprintf(log_route, sizeof(log_route),
+                          "/api/home_control_center/logs?reset=%s", panel_logs_reset_reason());
+            const int log_status = panel_http_post_binary(
+                active_creds.origin, log_route, active_creds.token,
+                "text/plain; charset=utf-8",
+                reinterpret_cast<const uint8_t *>(log_upload_buf), n,
+                active_creds.verify_tls);
+            ESP_LOGI(tag, "event=logs_upload status=%d bytes=%zu", log_status, n);
         }
     }
     return true;
