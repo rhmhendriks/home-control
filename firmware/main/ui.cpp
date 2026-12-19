@@ -4204,10 +4204,19 @@ void cameras_page(lv_obj_t *body, bool portrait) {
     lv_obj_set_style_pad_row(cgrid, 14, 0);
     lv_obj_set_style_pad_column(cgrid, 14, 0);
 
-    for (size_t i = 0; i < snapshot.camera_count && i < 4; ++i) {
+    for (size_t i = 0; i < snapshot.camera_count && i < 8; ++i) {
         const PanelCameraInfo &c = snapshot.cameras[i];
-        const bool is_sel = (active_cam_id[0] && std::strcmp(active_cam_id, c.id) == 0 && active_cam_mode > 0);
-        const bool is_live = (is_sel && active_cam_mode == 2);
+        bool is_sel = false;
+        bool is_live = false;
+        const char *sel_vid = nullptr;
+        for (size_t v = 0; v < c.view_count && v < 3; ++v) {
+            if (active_cam_id[0] && std::strcmp(active_cam_id, c.views[v].id) == 0 && active_cam_mode > 0) {
+                is_sel = true;
+                is_live = (active_cam_mode == 2 && c.views[v].live);
+                sel_vid = c.views[v].id;
+                break;
+            }
+        }
 
         lv_obj_t *card = column(cgrid, portrait ? LV_PCT(100) : 350, LV_SIZE_CONTENT, 10);
         style_card(card, is_sel);
@@ -4219,22 +4228,23 @@ void cameras_page(lv_obj_t *body, bool portrait) {
         if (is_live) text(top, "LIVE", &ui_font_14, col_accent);
         else if (is_sel) text(top, "Opname", &ui_font_14, col_muted);
 
-        if (is_sel) {
+        if (is_sel && sel_vid) {
             const uint8_t *px = nullptr;
             uint16_t w = 0, h = 0;
-            if (panel_get_camera_snap(c.id, px, w, h) && px && w > 0 && h > 0) {
-                cam_dsc_pool[i] = {};
-                cam_dsc_pool[i].header.magic = LV_IMAGE_HEADER_MAGIC;
-                cam_dsc_pool[i].header.cf = LV_COLOR_FORMAT_RGB565;
-                cam_dsc_pool[i].header.w = w;
-                cam_dsc_pool[i].header.h = h;
-                cam_dsc_pool[i].header.stride = w * 2;
-                cam_dsc_pool[i].data_size = static_cast<uint32_t>(w) * h * 2;
-                cam_dsc_pool[i].data = px;
-                std::snprintf(cam_dsc_ids[i], sizeof(cam_dsc_ids[i]), "%s", c.id);
+            const size_t slot = i % 4;
+            if (panel_get_camera_snap(sel_vid, px, w, h) && px && w > 0 && h > 0) {
+                cam_dsc_pool[slot] = {};
+                cam_dsc_pool[slot].header.magic = LV_IMAGE_HEADER_MAGIC;
+                cam_dsc_pool[slot].header.cf = LV_COLOR_FORMAT_RGB565;
+                cam_dsc_pool[slot].header.w = w;
+                cam_dsc_pool[slot].header.h = h;
+                cam_dsc_pool[slot].header.stride = w * 2;
+                cam_dsc_pool[slot].data_size = static_cast<uint32_t>(w) * h * 2;
+                cam_dsc_pool[slot].data = px;
+                std::snprintf(cam_dsc_ids[slot], sizeof(cam_dsc_ids[slot]), "%s", sel_vid);
 
                 lv_obj_t *img = lv_image_create(card);
-                lv_image_set_src(img, &cam_dsc_pool[i]);
+                lv_image_set_src(img, &cam_dsc_pool[slot]);
                 lv_obj_set_size(img, 320, 180);
                 lv_obj_set_style_radius(img, 10, 0);
                 lv_obj_set_style_clip_corner(img, true, 0);
@@ -4251,36 +4261,37 @@ void cameras_page(lv_obj_t *body, bool portrait) {
         }
 
         lv_obj_t *btns = row(card, LV_PCT(100), LV_SIZE_CONTENT, 8);
-        lv_obj_t *b_last = button(btns, "Laatste opname", [](lv_event_t *ev) {
-            const auto idx = reinterpret_cast<uintptr_t>(lv_event_get_user_data(ev));
-            if (idx < snapshot.camera_count) {
-                std::snprintf(active_cam_id, sizeof(active_cam_id), "%s", snapshot.cameras[idx].id);
-                active_cam_mode = 1;
-                panel_fetch_camera_snap(active_cam_id);
-                render_now();
-            }
-            last_touch = lv_tick_get();
-        }, reinterpret_cast<void *>(i), is_sel && !is_live);
-        lv_obj_set_flex_grow(b_last, 1);
+        const size_t vcnt = c.view_count > 0 ? (c.view_count > 3 ? 3 : c.view_count) : 1;
+        for (size_t v = 0; v < vcnt; ++v) {
+            const char *vlabel = c.views[v].label[0] ? c.views[v].label : "Bekijken";
+            const bool v_active = (is_sel && sel_vid && std::strcmp(sel_vid, c.views[v].id) == 0);
+            const bool v_is_live_btn = c.views[v].live;
+            const uintptr_t packed = (static_cast<uintptr_t>(i) << 4) | static_cast<uintptr_t>(v);
+            char btxt[40];
+            if (v_active && v_is_live_btn) std::snprintf(btxt, sizeof(btxt), "Stop live");
+            else std::snprintf(btxt, sizeof(btxt), "%s", vlabel);
 
-        lv_obj_t *b_live = button(btns, is_live ? "Stop live" : "Live bekijken", [](lv_event_t *ev) {
-            const auto idx = reinterpret_cast<uintptr_t>(lv_event_get_user_data(ev));
-            if (idx < snapshot.camera_count) {
-                const char *cid = snapshot.cameras[idx].id;
-                if (active_cam_mode == 2 && std::strcmp(active_cam_id, cid) == 0) {
-                    active_cam_mode = 0;
-                    active_cam_id[0] = '\0';
-                } else {
-                    std::snprintf(active_cam_id, sizeof(active_cam_id), "%s", cid);
-                    active_cam_mode = 2;
-                    last_cam_live_tick = lv_tick_get();
-                    panel_fetch_camera_snap(active_cam_id);
+            lv_obj_t *vb = button(btns, btxt, [](lv_event_t *ev) {
+                const auto p = reinterpret_cast<uintptr_t>(lv_event_get_user_data(ev));
+                const size_t ci = p >> 4;
+                const size_t vi = p & 0x0Fu;
+                if (ci < snapshot.camera_count && vi < snapshot.cameras[ci].view_count) {
+                    const PanelCameraView &vw = snapshot.cameras[ci].views[vi];
+                    if (active_cam_mode == 2 && std::strcmp(active_cam_id, vw.id) == 0) {
+                        active_cam_mode = 0;
+                        active_cam_id[0] = '\0';
+                    } else {
+                        std::snprintf(active_cam_id, sizeof(active_cam_id), "%s", vw.id);
+                        active_cam_mode = vw.live ? 2 : 1;
+                        last_cam_live_tick = lv_tick_get();
+                        panel_fetch_camera_snap(active_cam_id);
+                    }
+                    render_now();
                 }
-                render_now();
-            }
-            last_touch = lv_tick_get();
-        }, reinterpret_cast<void *>(i), is_live);
-        lv_obj_set_flex_grow(b_live, 1);
+                last_touch = lv_tick_get();
+            }, reinterpret_cast<void *>(packed), v_active);
+            lv_obj_set_flex_grow(vb, 1);
+        }
     }
 }
 

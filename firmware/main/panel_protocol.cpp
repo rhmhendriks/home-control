@@ -803,6 +803,29 @@ bool panel_parse_cameras(const char *body, PanelSnapshot &out) {
         text(c.id, id);
         text(c.name, value(node, "name"));
         text(c.state, value(node, "state"));
+        const cJSON *views = cJSON_GetObjectItemCaseSensitive(node, "views");
+        if (cJSON_IsArray(views)) {
+            const cJSON *vn = nullptr;
+            cJSON_ArrayForEach(vn, views) {
+                if (c.view_count == 3) break;
+                if (!cJSON_IsObject(vn)) continue;
+                const char *vid = value(vn, "id");
+                if (!vid || !*vid) continue;
+                PanelCameraView &vw = c.views[c.view_count++];
+                vw = {};
+                text(vw.id, vid);
+                text(vw.label, value(vn, "label"));
+                vw.live = flag(vn, "live");
+            }
+        }
+        if (c.view_count == 0) {
+            // Fallback for older HA integration returning flat camera entries.
+            PanelCameraView &vw = c.views[c.view_count++];
+            vw = {};
+            text(vw.id, c.id);
+            text(vw.label, "Bekijken");
+            vw.live = true;
+        }
     }
     return true;
 }

@@ -226,10 +226,18 @@ struct PanelSecurityState {
 };
 
 /** One camera entity listed on the Camera's page. */
+struct PanelCameraView {
+    char id[129];
+    char label[32];
+    bool live;
+};
+
 struct PanelCameraInfo {
     char id[129];
     char name[65];
     char state[24];
+    size_t view_count;
+    PanelCameraView views[3];
 };
 
 /** OTA update directive attached by Home Assistant when a verified update is queued. */
