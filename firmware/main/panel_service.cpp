@@ -322,11 +322,14 @@ void apply_dashboard(const PanelSnapshot &parsed, bool force_ready) {
     }
     if (changed) {
         ++shared_snapshot.revision;
-        ESP_LOGI(tag, "event=dashboard_updated display=%s area=%s entities=%zu media=%d bri=%u idle=%us",
+        ESP_LOGI(tag, "event=dashboard_updated display=%s area=%s entities=%zu media=%d bri=%u idle=%us int=%zu psram=%zu reset=%s",
                  shared_snapshot.display_name, shared_snapshot.area,
                  shared_snapshot.entity_count, shared_snapshot.has_media_player ? 1 : 0,
                  static_cast<unsigned>(shared_snapshot.brightness_pct),
-                 static_cast<unsigned>(shared_snapshot.idle_timeout_s));
+                 static_cast<unsigned>(shared_snapshot.idle_timeout_s),
+                 heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 panel_logs_reset_reason());
     }
     xSemaphoreGive(state_mutex);
 

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -1862,10 +1863,165 @@ void render_room_body(lv_obj_t *content, bool portrait) {
         }
     }
 
-    // Separate room categories: Licht, Schakelaars, Energie, Media (with cover art), and foldable Overige apparaten.
+    // Separate room categories: Licht, Schakelaars, Stopcontacten (met stekker-effect),
+    // Energie (gegroepeerd per apparaat met metertje), Media (met cover art), en inklapbare Overige apparaten.
     light_section(content, portrait);
     entity_section(content, "Schakelaars", PanelGroup::Switch, true, portrait);
-    entity_section(content, "Energie", PanelGroup::Energy, false, portrait);
+
+    // Stopcontacten above Energie, with recognizable plug/power effect.
+    size_t outlet_cnt = 0;
+    for (size_t i = 0; i < total; ++i) {
+        if (groups[i] == PanelGroup::Outlet) ++outlet_cnt;
+    }
+    if (outlet_cnt > 0) {
+        text(content, "Stopcontacten", &ui_font_20, col_text);
+        lv_obj_t *ogrid = lv_obj_create(content);
+        clear_box(ogrid);
+        lv_obj_set_width(ogrid, LV_PCT(100));
+        lv_obj_set_height(ogrid, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(ogrid, LV_FLEX_FLOW_ROW_WRAP);
+        lv_obj_set_style_pad_row(ogrid, 10, 0);
+        lv_obj_set_style_pad_column(ogrid, 10, 0);
+        const int opct = portrait ? 48 : 31;
+        for (size_t i = 0; i < total; ++i) {
+            if (groups[i] != PanelGroup::Outlet) continue;
+            const PanelEntity &oe = ents[i];
+            const bool is_on = (std::strcmp(oe.state, "on") == 0);
+            lv_obj_t *card = row(ogrid, LV_PCT(opct), 76, 10);
+            style_card(card, is_on);
+            lv_obj_set_flex_align(card, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            if (is_on) {
+                lv_obj_set_style_border_color(card, lv_color_hex(0x22C55E), 0);
+                lv_obj_set_style_border_width(card, 2, 0);
+            }
+            lv_obj_t *ic = text(card, LV_SYMBOL_CHARGE, &ui_font_20, is_on ? 0x22C55Eu : col_muted);
+            lv_obj_set_event_bubble(ic, true);
+            lv_obj_t *meta = column(card, 0, LV_SIZE_CONTENT, 2);
+            lv_obj_set_flex_grow(meta, 1);
+            lv_obj_t *nm = text(meta, oe.name, &ui_font_16, col_text);
+            lv_obj_set_width(nm, LV_PCT(100));
+            lv_label_set_long_mode(nm, LV_LABEL_LONG_DOT);
+            text(meta, is_on ? "Aan" : "Uit", &ui_font_14, is_on ? 0x22C55Eu : col_muted);
+            lv_obj_t *pb = button(card, LV_SYMBOL_POWER,
+                                  [](lv_event_t *ev) {
+                                      const auto idx = reinterpret_cast<uintptr_t>(lv_event_get_user_data(ev));
+                                      size_t cnt = 0;
+                                      const PanelGroup *gs = nullptr;
+                                      const PanelEntity *es = active_entities(cnt, gs);
+                                      if (idx < cnt) trigger_active_action(es[idx].id, "toggle");
+                                      last_touch = lv_tick_get();
+                                  },
+                                  reinterpret_cast<void *>(i), is_on);
+            lv_obj_set_size(pb, 44, 42);
+        }
+    }
+
+    // Energie: group entities sharing the same device prefix (e.g. "Kerstboom ...") into ONE card with mini meter bars.
+    size_t energy_cnt = 0;
+    for (size_t i = 0; i < total; ++i) {
+        if (groups[i] == PanelGroup::Energy) ++energy_cnt;
+    }
+    if (energy_cnt > 0) {
+        text(content, "Energie", &ui_font_20, col_text);
+        lv_obj_t *egrid = lv_obj_create(content);
+        clear_box(egrid);
+        lv_obj_set_width(egrid, LV_PCT(100));
+        lv_obj_set_height(egrid, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(egrid, LV_FLEX_FLOW_ROW_WRAP);
+        lv_obj_set_style_pad_row(egrid, 10, 0);
+        lv_obj_set_style_pad_column(egrid, 10, 0);
+
+        struct EnergyGrp {
+            char prefix[40];
+            size_t idxs[6];
+            size_t count;
+        };
+        static EnergyGrp egrps[16];
+        size_t egrp_cnt = 0;
+        for (size_t i = 0; i < total; ++i) {
+            if (groups[i] != PanelGroup::Energy) continue;
+            char pfx[40]{};
+            const char *nm = ents[i].name;
+            const char *sp = std::strchr(nm, ' ');
+            const size_t plen = sp ? static_cast<size_t>(sp - nm) : std::strlen(nm);
+            const size_t cpy = (plen < sizeof(pfx) - 1) ? plen : (sizeof(pfx) - 1);
+            std::memcpy(pfx, nm, cpy);
+            pfx[cpy] = '\0';
+
+            size_t found = egrp_cnt;
+            for (size_t g = 0; g < egrp_cnt; ++g) {
+                bool same = true;
+                for (size_t k = 0;; ++k) {
+                    char a = egrps[g].prefix[k], b = pfx[k];
+                    if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+                    if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+                    if (a != b) { same = false; break; }
+                    if (!a) break;
+                }
+                if (same) { found = g; break; }
+            }
+            if (found == egrp_cnt) {
+                if (egrp_cnt >= 16) continue;
+                egrps[egrp_cnt] = {};
+                std::snprintf(egrps[egrp_cnt].prefix, sizeof(egrps[egrp_cnt].prefix), "%s", pfx);
+                ++egrp_cnt;
+            }
+            if (egrps[found].count < 6) egrps[found].idxs[egrps[found].count++] = i;
+        }
+
+        const int epct = portrait ? 100 : 48;
+        for (size_t g = 0; g < egrp_cnt; ++g) {
+            lv_obj_t *card = column(egrid, LV_PCT(epct), LV_SIZE_CONTENT, 6);
+            style_card(card);
+            lv_obj_set_style_pad_all(card, 12, 0);
+
+            lv_obj_t *hdr = row(card, LV_PCT(100), LV_SIZE_CONTENT, 6);
+            lv_obj_set_flex_align(hdr, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            text(hdr, LV_SYMBOL_CHARGE, &ui_font_14, col_accent);
+            text(hdr, egrps[g].prefix, &ui_font_16, col_text);
+
+            for (size_t m = 0; m < egrps[g].count; ++m) {
+                const PanelEntity &ee = ents[egrps[g].idxs[m]];
+                const char *sub = ee.name;
+                const size_t pl = std::strlen(egrps[g].prefix);
+                if (egrps[g].count > 1 && std::strlen(sub) > pl && sub[pl] == ' ') sub += pl + 1;
+
+                lv_obj_t *mrow = row(card, LV_PCT(100), LV_SIZE_CONTENT, 8);
+                lv_obj_set_flex_align(mrow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+                lv_obj_t *ml = text(mrow, sub, &ui_font_14, col_muted);
+                lv_obj_set_width(ml, 0);
+                lv_obj_set_flex_grow(ml, 1);
+                lv_label_set_long_mode(ml, LV_LABEL_LONG_DOT);
+                char vb[48];
+                format_state(ee, vb, sizeof(vb));
+                to_dutch_decimal(vb);
+                text(mrow, vb, &ui_font_14, col_text);
+
+                // Parse numeric value for a compact mini visual meter bar.
+                char *endp = nullptr;
+                const float val = std::strtof(ee.state, &endp);
+                if (endp && endp != ee.state && val >= 0.0f) {
+                    float scale = 100.0f;
+                    if (std::strcmp(ee.unit, "W") == 0) scale = 2500.0f;
+                    else if (std::strcmp(ee.unit, "kWh") == 0) scale = 10.0f;
+                    else if (std::strcmp(ee.unit, "V") == 0) scale = 250.0f;
+                    else if (std::strcmp(ee.unit, "A") == 0) scale = 16.0f;
+                    else if (std::strcmp(ee.unit, "m³") == 0) scale = 10.0f;
+                    int pct = static_cast<int>((val / scale) * 100.0f);
+                    if (pct < 2 && val > 0.0f) pct = 2;
+                    if (pct > 100) pct = 100;
+                    lv_obj_t *mb = lv_bar_create(card);
+                    lv_obj_set_size(mb, LV_PCT(100), 5);
+                    lv_bar_set_range(mb, 0, 100);
+                    lv_bar_set_value(mb, pct, LV_ANIM_OFF);
+                    lv_obj_set_style_bg_color(mb, lv_color_hex(0x232833), LV_PART_MAIN);
+                    lv_obj_set_style_bg_color(mb, lv_color_hex(col_accent), LV_PART_INDICATOR);
+                    lv_obj_set_style_radius(mb, 3, LV_PART_MAIN);
+                    lv_obj_set_style_radius(mb, 3, LV_PART_INDICATOR);
+                }
+            }
+        }
+    }
 
     // Media players inside this room (with cover art inside each tile!).
     size_t media_count = 0;
@@ -1918,14 +2074,13 @@ void render_room_body(lv_obj_t *content, bool portrait) {
         }
     }
 
-    // Foldable "Overige apparaten" (Stopcontacten, Sensoren, Overigen).
-    size_t outlet_cnt = 0, sensor_cnt = 0, dev_cnt = 0;
+    // Foldable "Overige apparaten" (Sensoren, Overigen — Stopcontacten staan nu boven Energie).
+    size_t sensor_cnt = 0, dev_cnt = 0;
     for (size_t i = 0; i < total; ++i) {
-        if (groups[i] == PanelGroup::Outlet) ++outlet_cnt;
-        else if (groups[i] == PanelGroup::Sensor) ++sensor_cnt;
+        if (groups[i] == PanelGroup::Sensor) ++sensor_cnt;
         else if (groups[i] == PanelGroup::Device) ++dev_cnt;
     }
-    const size_t other_total = outlet_cnt + sensor_cnt + dev_cnt;
+    const size_t other_total = sensor_cnt + dev_cnt;
     if (other_total > 0) {
         char fold_lbl[80];
         std::snprintf(fold_lbl, sizeof(fold_lbl), "%s Overige apparaten (%zu)",
@@ -1934,7 +2089,6 @@ void render_room_body(lv_obj_t *content, bool portrait) {
         lv_obj_set_width(fold_btn, LV_PCT(100));
         lv_obj_set_height(fold_btn, 48);
         if (other_devices_expanded) {
-            entity_section(content, "Stopcontacten", PanelGroup::Outlet, true, portrait);
             entity_section(content, "Sensoren", PanelGroup::Sensor, false, portrait);
             entity_section(content, "Overigen", PanelGroup::Device, false, portrait);
         }
