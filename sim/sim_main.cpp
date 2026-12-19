@@ -48,7 +48,7 @@ std::queue<SimCmd> g_cmds;
 struct CamSlot {
     std::string id;
     std::vector<uint8_t> pixels;
-    uint16_t w = 320, h = 180;
+    uint16_t w = 480, h = 270;
     uint32_t last_used = 0;
 };
 CamSlot g_cams[4];
@@ -368,9 +368,9 @@ void worker_loop() {
                 break;
             case SimCmd::FetchCamSnap: {
                 const int st = http_req(g_origin,
-                                        "/api/home_control_center/camera/snap?entity_id=" + url_enc(cmd.a1) + "&w=320&h=180&fmt=rgb565&live=1",
+                                        "/api/home_control_center/camera/snap?entity_id=" + url_enc(cmd.a1) + "&w=480&h=270&fmt=rgb565&live=1",
                                         nullptr, g_token, body, g_verify_tls);
-                if (st == 200 && body.size() == 320u * 180u * 2u) {
+                if (st == 200 && body.size() == 480u * 270u * 2u) {
                     std::lock_guard<std::mutex> lk(g_mtx);
                     int target = 0;
                     uint32_t lru = UINT32_MAX;

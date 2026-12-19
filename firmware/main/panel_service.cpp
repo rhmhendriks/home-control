@@ -60,8 +60,8 @@ constexpr uint16_t art_dim = 80;
 constexpr size_t art_byte_size = static_cast<size_t>(art_dim) * art_dim * 2;
 
 constexpr size_t cam_slots_max = 4;
-constexpr uint16_t cam_snap_w = 320;
-constexpr uint16_t cam_snap_h = 180;
+constexpr uint16_t cam_snap_w = 480;
+constexpr uint16_t cam_snap_h = 270;
 constexpr size_t cam_snap_bytes = static_cast<size_t>(cam_snap_w) * cam_snap_h * 2;
 
 struct CamSlot {

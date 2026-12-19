@@ -4558,25 +4558,29 @@ void render_now() {
         lv_obj_set_style_bg_opa(ov, LV_OPA_COVER, 0);
 
         cam_fs_img = lv_image_create(ov);
-        const uint32_t sx = (static_cast<uint32_t>(disp_w) * 256U) / 320U;
-        const uint32_t sy = (static_cast<uint32_t>(disp_h - 110) * 256U) / 180U;
+        cam_fs_refresh_frame();
+        const uint32_t base_w = cam_fs_dsc.header.w ? cam_fs_dsc.header.w : 480U;
+        const uint32_t base_h = cam_fs_dsc.header.h ? cam_fs_dsc.header.h : 270U;
+        const uint32_t sx = (static_cast<uint32_t>(disp_w) * 256U) / base_w;
+        const uint32_t sy = (static_cast<uint32_t>(disp_h - 104) * 256U) / base_h;
         const uint32_t sc = (sx < sy) ? sx : sy;
         lv_image_set_scale(cam_fs_img, static_cast<uint32_t>(sc));
-        lv_obj_align(cam_fs_img, LV_ALIGN_CENTER, 0, 10);
+        lv_obj_align(cam_fs_img, LV_ALIGN_CENTER, 0, 22);
 
-        cam_fs_status = text(ov, "Wachten op camerabeeld...", &ui_font_16, col_muted);
-        lv_obj_align(cam_fs_status, LV_ALIGN_CENTER, 0, 10);
-        cam_fs_refresh_frame();
+        cam_fs_status = text(ov, "Live WebRTC verbinden...", &ui_font_16, col_muted);
+        lv_obj_align(cam_fs_status, LV_ALIGN_CENTER, 0, 22);
+        if (cam_fs_dsc.data) lv_obj_add_flag(cam_fs_status, LV_OBJ_FLAG_HIDDEN);
 
-        lv_obj_t *top = row(ov, disp_w - 32, LV_SIZE_CONTENT, 12);
-        lv_obj_set_pos(top, 16, 16);
+        lv_obj_t *top = row(ov, disp_w - 48, LV_SIZE_CONTENT, 12);
+        lv_obj_set_pos(top, 24, 16);
         lv_obj_set_flex_align(top, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_t *left = row(top, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 10);
         lv_obj_set_flex_align(left, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         text(left, cam_fs_name[0] ? cam_fs_name : "Camera", &ui_font_20, col_text);
         if (active_cam_mode == 2) text(left, "LIVE", &ui_font_14, col_accent);
 
-        lv_obj_t *rbtns = row(top, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 8);
+        lv_obj_t *rbtns = row(top, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 10);
+        lv_obj_set_style_pad_right(rbtns, 4, 0);
         if (active_cam_mode == 2) {
             lv_obj_t *sb = button(rbtns, "Stop live", [](lv_event_t *) {
                 active_cam_mode = 0;
@@ -4584,10 +4588,12 @@ void render_now() {
                 cam_fullscreen = false;
                 cam_fs_mounted = false;
                 cam_fs_img = nullptr;
+                cam_fs_status = nullptr;
                 render_now();
                 last_touch = lv_tick_get();
             }, nullptr, false);
-            lv_obj_set_style_pad_hor(sb, 14, 0);
+            lv_obj_set_width(sb, LV_SIZE_CONTENT);
+            lv_obj_set_style_pad_hor(sb, 16, 0);
         }
         lv_obj_t *cb = button(rbtns, LV_SYMBOL_CLOSE " Sluiten", [](lv_event_t *) {
             cam_fullscreen = false;
@@ -4597,7 +4603,8 @@ void render_now() {
             render_now();
             last_touch = lv_tick_get();
         }, nullptr, true);
-        lv_obj_set_style_pad_hor(cb, 14, 0);
+        lv_obj_set_width(cb, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_hor(cb, 16, 0);
         return;
     }
     cam_fs_mounted = false;

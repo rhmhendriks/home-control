@@ -4,7 +4,7 @@
 #include <cstdint>
 
 /** Canonical semantic firmware version reported to Home Assistant and checked against GitHub Releases. */
-constexpr const char *PANEL_FW_VERSION = "v0.6.0";
+constexpr const char *PANEL_FW_VERSION = "v0.7.0";
 
 /** Progress callback invoked during streaming OTA download & verification. */
 using PanelOtaProgressFn = void (*)(const char *status, uint8_t progress_pct, const char *message);
