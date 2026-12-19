@@ -4163,8 +4163,33 @@ void alarm_page(lv_obj_t *body, bool portrait) {
 
 /** On-demand camera state: never auto-loads all cameras; loads only the selected camera on click. */
 char active_cam_id[129] = {};
+char cam_fs_name[65] = {};
 uint8_t active_cam_mode = 0; // 0 = idle, 1 = laatste opname, 2 = live bekijken
+bool cam_fullscreen = false;
+bool cam_fs_mounted = false;
+lv_obj_t *cam_fs_img = nullptr;
+lv_image_dsc_t cam_fs_dsc{};
 uint32_t last_cam_live_tick = 0;
+uint32_t cam_fs_last_rev = 0;
+
+/** Update the fullscreen live image widget in-place without rebuilding the screen tree. */
+void cam_fs_refresh_frame() {
+    if (!cam_fs_img || !active_cam_id[0]) return;
+    const uint8_t *px = nullptr;
+    uint16_t w = 0, h = 0;
+    if (!panel_get_camera_snap(active_cam_id, px, w, h) || !px || w == 0 || h == 0) return;
+    cam_fs_dsc = {};
+    cam_fs_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    cam_fs_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+    cam_fs_dsc.header.w = w;
+    cam_fs_dsc.header.h = h;
+    cam_fs_dsc.header.stride = w * 2;
+    cam_fs_dsc.data_size = static_cast<uint32_t>(w) * h * 2;
+    cam_fs_dsc.data = px;
+    lv_image_set_src(cam_fs_img, &cam_fs_dsc);
+    lv_obj_invalidate(cam_fs_img);
+    cam_fs_last_rev = snapshot.camera_snap_rev;
+}
 
 /** Render the Camera's page with per-camera on-demand buttons (Laatste opname / Live bekijken). */
 void cameras_page(lv_obj_t *body, bool portrait) {
@@ -4248,6 +4273,17 @@ void cameras_page(lv_obj_t *body, bool portrait) {
                 lv_obj_set_size(img, 320, 180);
                 lv_obj_set_style_radius(img, 10, 0);
                 lv_obj_set_style_clip_corner(img, true, 0);
+                lv_obj_set_clickable(img, true);
+                lv_obj_add_event_cb(img, [](lv_event_t *ev) {
+                    const auto idx = reinterpret_cast<uintptr_t>(lv_event_get_user_data(ev));
+                    if (idx < snapshot.camera_count) {
+                        std::snprintf(cam_fs_name, sizeof(cam_fs_name), "%s", snapshot.cameras[idx].name);
+                        cam_fullscreen = true;
+                        cam_fs_mounted = false;
+                        render_now();
+                    }
+                    last_touch = lv_tick_get();
+                }, LV_EVENT_CLICKED, reinterpret_cast<void *>(i));
             } else {
                 lv_obj_t *ph = lv_obj_create(card);
                 clear_box(ph);
@@ -4261,6 +4297,20 @@ void cameras_page(lv_obj_t *body, bool portrait) {
         }
 
         lv_obj_t *btns = row(card, LV_PCT(100), LV_SIZE_CONTENT, 8);
+        if (is_sel) {
+            lv_obj_t *fs_btn = button(btns, LV_SYMBOL_EYE_OPEN " Groot", [](lv_event_t *ev) {
+                const auto idx = reinterpret_cast<uintptr_t>(lv_event_get_user_data(ev));
+                if (idx < snapshot.camera_count) {
+                    std::snprintf(cam_fs_name, sizeof(cam_fs_name), "%s", snapshot.cameras[idx].name);
+                    cam_fullscreen = true;
+                    cam_fs_mounted = false;
+                    render_now();
+                }
+                last_touch = lv_tick_get();
+            }, reinterpret_cast<void *>(i), false);
+            lv_obj_set_width(fs_btn, LV_SIZE_CONTENT);
+            lv_obj_set_style_pad_hor(fs_btn, 12, 0);
+        }
         const size_t vcnt = c.view_count > 0 ? (c.view_count > 3 ? 3 : c.view_count) : 1;
         for (size_t v = 0; v < vcnt; ++v) {
             const char *vlabel = c.views[v].label[0] ? c.views[v].label : "Bekijken";
@@ -4297,6 +4347,64 @@ void cameras_page(lv_obj_t *body, bool portrait) {
 
 void render_now() {
     flow_dot_count = 0;
+
+    // Keep fullscreen camera overlay mounted and update frames in-place for smooth live playback.
+    if (cam_fullscreen && current == Page::Cameras && active_cam_id[0] && active_cam_mode > 0) {
+        if (cam_fs_mounted && cam_fs_img) {
+            if (snapshot.camera_snap_rev != cam_fs_last_rev) cam_fs_refresh_frame();
+            return;
+        }
+        lv_obj_clean(root);
+        cam_fs_mounted = true;
+        const int disp_w = lv_display_get_horizontal_resolution(nullptr);
+        const int disp_h = lv_display_get_vertical_resolution(nullptr);
+        lv_obj_t *ov = lv_obj_create(root);
+        clear_box(ov);
+        lv_obj_set_size(ov, disp_w, disp_h);
+        lv_obj_set_style_bg_color(ov, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_opa(ov, LV_OPA_COVER, 0);
+
+        cam_fs_img = lv_image_create(ov);
+        const uint32_t sx = (static_cast<uint32_t>(disp_w) * 256U) / 320U;
+        const uint32_t sy = (static_cast<uint32_t>(disp_h - 110) * 256U) / 180U;
+        const uint32_t sc = (sx < sy) ? sx : sy;
+        lv_image_set_scale(cam_fs_img, static_cast<uint32_t>(sc));
+        lv_obj_align(cam_fs_img, LV_ALIGN_CENTER, 0, 10);
+        cam_fs_refresh_frame();
+
+        lv_obj_t *top = row(ov, disp_w - 32, LV_SIZE_CONTENT, 12);
+        lv_obj_set_pos(top, 16, 16);
+        lv_obj_set_flex_align(top, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_t *left = row(top, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 10);
+        lv_obj_set_flex_align(left, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        text(left, cam_fs_name[0] ? cam_fs_name : "Camera", &ui_font_20, col_text);
+        if (active_cam_mode == 2) text(left, "LIVE", &ui_font_14, col_accent);
+
+        lv_obj_t *rbtns = row(top, LV_SIZE_CONTENT, LV_SIZE_CONTENT, 8);
+        if (active_cam_mode == 2) {
+            lv_obj_t *sb = button(rbtns, "Stop live", [](lv_event_t *) {
+                active_cam_mode = 0;
+                active_cam_id[0] = '\0';
+                cam_fullscreen = false;
+                cam_fs_mounted = false;
+                cam_fs_img = nullptr;
+                render_now();
+                last_touch = lv_tick_get();
+            }, nullptr, false);
+            lv_obj_set_style_pad_hor(sb, 14, 0);
+        }
+        lv_obj_t *cb = button(rbtns, LV_SYMBOL_CLOSE " Sluiten", [](lv_event_t *) {
+            cam_fullscreen = false;
+            cam_fs_mounted = false;
+            cam_fs_img = nullptr;
+            render_now();
+            last_touch = lv_tick_get();
+        }, nullptr, true);
+        lv_obj_set_style_pad_hor(cb, 14, 0);
+        return;
+    }
+    cam_fs_mounted = false;
+    cam_fs_img = nullptr;
 
     // Keep the OTA overlay mounted and update widgets in-place so LVGL NEVER flashes blue
     // by clearing the MIPI-DSI framebuffer repeatedly during flash erase/write!
@@ -4487,18 +4595,24 @@ void ui_timer(lv_timer_t *) {
     if (snapshot.stage != PanelStage::Ready) return;
     if (current == Page::Cameras && active_cam_mode == 2 && active_cam_id[0]) {
         const uint32_t now_tick = lv_tick_get();
-        if (now_tick - last_cam_live_tick >= 3000u) {
+        if (now_tick - last_cam_live_tick >= 350u) {
             last_cam_live_tick = now_tick;
             panel_fetch_camera_snap(active_cam_id);
         }
+        if (cam_fullscreen && cam_fs_mounted && cam_fs_img && snapshot.camera_snap_rev != cam_fs_last_rev) {
+            cam_fs_refresh_frame();
+        }
     } else if (current != Page::Cameras && active_cam_mode == 2) {
         active_cam_mode = 0;
+        cam_fullscreen = false;
+        cam_fs_mounted = false;
+        cam_fs_img = nullptr;
     }
     const uint32_t eff_idle_ms =
         (snapshot.idle_timeout_s >= 15 && snapshot.idle_timeout_s <= 600)
             ? static_cast<uint32_t>(snapshot.idle_timeout_s) * 1000u
             : default_idle_ms;
-    if (current != Page::Ambient && !dialog_light_id[0] &&
+    if (current != Page::Ambient && !dialog_light_id[0] && !cam_fullscreen &&
         active_media_dialog == MediaDialog::None && !media_search_kb_open &&
         idle_expired(lv_tick_get(), last_touch, eff_idle_ms)) {
         current = Page::Ambient;

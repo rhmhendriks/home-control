@@ -555,9 +555,14 @@ void handle_fetch_cameras() {
 
 void url_encode_query(const char *src, char *dst, size_t cap);
 
+volatile bool cam_snap_busy = false;
+
 /** Fetch a live 320x180 RGB565 camera snapshot into PSRAM cache. */
 void handle_fetch_camera_snap(const char *entity_id) {
-    if (!cam_cache || !active_creds.origin[0] || !active_creds.token[0] || !entity_id || !entity_id[0]) return;
+    if (!cam_cache || !active_creds.origin[0] || !active_creds.token[0] || !entity_id || !entity_id[0]) {
+        cam_snap_busy = false;
+        return;
+    }
     char enc[160]{};
     url_encode_query(entity_id, enc, sizeof(enc));
     char route[240];
@@ -596,6 +601,7 @@ void handle_fetch_camera_snap(const char *entity_id) {
     } else {
         ESP_LOGW(tag, "event=cam_snap_failed entity=%s http=%d bytes=%zu", entity_id, status, got);
     }
+    cam_snap_busy = false;
 }
 
 /** Sync display hardware settings (rotation, brightness, idle_timeout_s) back to Home Assistant. */
@@ -1582,11 +1588,16 @@ bool panel_fetch_cameras() {
 }
 
 bool panel_fetch_camera_snap(const char *entity_id) {
-    if (!entity_id || !entity_id[0]) return false;
+    if (!entity_id || !entity_id[0] || cam_snap_busy) return false;
+    cam_snap_busy = true;
     Command cmd{};
     cmd.type = CommandType::FetchCameraSnap;
     copy_str(cmd.arg1, entity_id);
-    return enqueue(cmd);
+    if (!enqueue(cmd)) {
+        cam_snap_busy = false;
+        return false;
+    }
+    return true;
 }
 
 bool panel_get_camera_snap(const char *entity_id, const uint8_t *&pixels_out, uint16_t &w_out, uint16_t &h_out) {
