@@ -368,7 +368,7 @@ void worker_loop() {
                 break;
             case SimCmd::FetchCamSnap: {
                 const int st = http_req(g_origin,
-                                        "/api/home_control_center/camera/snap?entity_id=" + url_enc(cmd.a1) + "&w=320&h=180&fmt=rgb565",
+                                        "/api/home_control_center/camera/snap?entity_id=" + url_enc(cmd.a1) + "&w=320&h=180&fmt=rgb565&live=1",
                                         nullptr, g_token, body, g_verify_tls);
                 if (st == 200 && body.size() == 320u * 180u * 2u) {
                     std::lock_guard<std::mutex> lk(g_mtx);

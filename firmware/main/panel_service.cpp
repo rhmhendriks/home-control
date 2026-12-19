@@ -570,7 +570,7 @@ void handle_fetch_camera_snap(const char *entity_id) {
     url_encode_query(entity_id, enc, sizeof(enc));
     char route[240];
     std::snprintf(route, sizeof(route),
-                  "/api/home_control_center/camera/snap?entity_id=%s&w=%u&h=%u&fmt=rgb565",
+                  "/api/home_control_center/camera/snap?entity_id=%s&w=%u&h=%u&fmt=rgb565&live=1",
                   enc, static_cast<unsigned>(cam_snap_w), static_cast<unsigned>(cam_snap_h));
 
     // Fetch directly into a target PSRAM slot to avoid extra copy or internal RAM spike.
