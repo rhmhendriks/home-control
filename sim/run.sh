@@ -14,10 +14,12 @@ SDL_DIR="/opt/homebrew/opt/sdl2"
 
 mkdir -p "$OBJ/lvgl"
 
+CJSON_DIR="$FW/managed_components/espressif__cjson/cJSON"
 INCLUDES=(
   "-I$SIM"
   "-I$SIM/stubs"
   "-I$FW/main"
+  "-I$CJSON_DIR"
   "-I$LVGL"
   "-I$LVGL/src"
   "-I$SDL_DIR/include"
@@ -43,16 +45,18 @@ if [ ! -f "$OUT/liblvgl_sim.a" ]; then
   ar rcs "$OUT/liblvgl_sim.a" "$OBJ"/lvgl/*.o
 fi
 
-echo "[sim] Compiling Home Control UI..."
+echo "[sim] Compiling Home Control UI + live HA protocol..."
+clang -O2 -c "$CJSON_DIR/cJSON.c" -o "$OBJ/cJSON.o"
 clang "${CFLAGS[@]}" -w -c "$FW/main/ui_fonts.c" -o "$OBJ/ui_fonts.o"
 clang++ "${CXXFLAGS[@]}" -w -c "$FW/main/navigation.cpp" -o "$OBJ/navigation.o"
+clang++ "${CXXFLAGS[@]}" -w -c "$FW/main/panel_protocol.cpp" -o "$OBJ/panel_protocol.o"
 clang++ "${CXXFLAGS[@]}" -w -c "$FW/main/ui.cpp" -o "$OBJ/ui.o"
 clang++ "${CXXFLAGS[@]}" -w -c "$SIM/sim_main.cpp" -o "$OBJ/sim_main.o"
 
 clang++ -O2 \
-  "$OBJ/sim_main.o" "$OBJ/ui.o" "$OBJ/ui_fonts.o" "$OBJ/navigation.o" \
+  "$OBJ/sim_main.o" "$OBJ/ui.o" "$OBJ/ui_fonts.o" "$OBJ/navigation.o" "$OBJ/panel_protocol.o" "$OBJ/cJSON.o" \
   "$OUT/liblvgl_sim.a" \
-  -L"$SDL_DIR/lib" -lSDL2 \
+  -L"$SDL_DIR/lib" -lSDL2 -lcurl -pthread \
   -o "$OUT/home_control_sim"
 
 if [ "${SIM_BUILD_ONLY:-0}" = "1" ]; then
