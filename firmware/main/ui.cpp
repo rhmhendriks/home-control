@@ -4325,6 +4325,9 @@ lv_obj_t *cam_fs_img = nullptr;
 lv_obj_t *cam_fs_status = nullptr;
 lv_obj_t *cam_list_obj = nullptr;
 lv_coord_t cam_scroll_y = 0;
+lv_obj_t *active_body_obj = nullptr;
+Page last_scroll_page = Page::Ambient;
+lv_coord_t saved_scroll_y = 0;
 lv_image_dsc_t cam_fs_dsc{};
 uint32_t last_cam_live_tick = 0;
 uint32_t cam_fs_last_rev = 0;
@@ -4526,6 +4529,18 @@ void cameras_page(lv_obj_t *body, bool portrait) {
 void render_now() {
     flow_dot_count = 0;
 
+    // Preserve scroll position across periodic HA state refreshes on the same page.
+    if (snapshot_valid && snapshot.stage == PanelStage::Ready && active_body_obj && current == last_scroll_page) {
+        lv_obj_t *sc = lv_obj_get_child(active_body_obj, 0);
+        if (sc && lv_obj_has_flag(sc, LV_OBJ_FLAG_SCROLLABLE)) {
+            saved_scroll_y = lv_obj_get_scroll_y(sc);
+        }
+    } else {
+        saved_scroll_y = 0;
+        last_scroll_page = current;
+    }
+    active_body_obj = nullptr;
+
     // Keep fullscreen camera overlay mounted and update frames in-place for smooth live playback.
     if (cam_fullscreen && current == Page::Cameras && active_cam_id[0] && active_cam_mode > 0) {
         if (cam_fs_mounted && cam_fs_img) {
@@ -4720,6 +4735,16 @@ void render_now() {
     } else {
         placeholder(body);
     }
+
+    // Restore scroll position when refreshing the same page.
+    active_body_obj = body;
+    if (saved_scroll_y > 0) {
+        lv_obj_t *sc = lv_obj_get_child(body, 0);
+        if (sc && lv_obj_has_flag(sc, LV_OBJ_FLAG_SCROLLABLE)) {
+            lv_obj_update_layout(sc);
+            lv_obj_scroll_to_y(sc, saved_scroll_y, LV_ANIM_OFF);
+        }
+    }
 }
 
 /** Poll snapshot updates from the worker task and handle idle return to Ambient. */
@@ -4764,13 +4789,22 @@ void ui_timer(lv_timer_t *) {
             current == Page::Energy || current == Page::Media || current == Page::Alarm ||
             current == Page::Cameras || current == Page::More))));
 
+    bool user_scrolling = false;
+    if (active_body_obj) {
+        lv_obj_t *sc = lv_obj_get_child(active_body_obj, 0);
+        if (sc && lv_obj_is_scrolling(sc)) user_scrolling = true;
+    }
+
     if (needs_render) {
-        if (slider_dragging || media_search_kb_open) {
+        if (slider_dragging || media_search_kb_open || user_scrolling) {
             pending_rerender = true;
         } else {
             pending_rerender = false;
             render();
         }
+    } else if (pending_rerender && !slider_dragging && !media_search_kb_open && !user_scrolling) {
+        pending_rerender = false;
+        render();
     } else if (old_revision != snapshot.revision && snapshot.stage != PanelStage::Ready) {
         if (status_label) lv_label_set_text(status_label, snapshot.message);
         if (snapshot.stage == PanelStage::WifiSetup && wifi_list) populate_wifi_list();
